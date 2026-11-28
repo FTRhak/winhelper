@@ -1,7 +1,7 @@
 //! Detail tooltip: a popup owned by the strip, shown below it (above near the
 //! bottom of the work area) after the cursor rests on the strip for `DELAY`.
 //! It never activates. It takes the mouse and stays open while the cursor is on
-//! it, so the cursor can reach the CPU row that opens the CPU flyout; a
+//! it, so the cursor can reach the CPU and RAM rows that open the details flyout; a
 //! right-click opens the panel's context menu.
 
 use std::time::Duration;
@@ -114,7 +114,7 @@ fn on_paint(hwnd: HWND) {
             palette: ui.theme.palette(),
             fonts: &ui.fonts,
             view: &ui.view,
-            cpu_row_hot: ui.cpu_row_hot,
+            hot_row: ui.hot_row,
         }
         .draw(buffer.dc);
         buffer.blit(guard.hdc);

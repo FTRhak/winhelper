@@ -403,4 +403,5 @@ Each phase builds and passes fmt / clippy `-D warnings` / test on its own.
    This is acceptable for v1; a split needs service enumeration per PID.
 3. Should the same flyout come to RAM (top by private working set) later? If so,
    keep `FlyoutPaint` generic over a "metric" label and value formatter from the
-   start.
+   start. **Answered:** yes, built as [ram-details.md](ram-details.md); the flyout
+   is now generic over `DetailRow`, and `AppCpu` became `AppUsage`.

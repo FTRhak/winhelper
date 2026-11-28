@@ -5,7 +5,7 @@
 //! (`window::on_netinfo`). Until data arrives every field is `None` and the
 //! UI renders its "unavailable" state.
 
-pub use crate::metrics::{AppCpu, Disk, Memory, ProcessList, Processes, Traffic};
+pub use crate::metrics::{AppUsage, Disk, Memory, ProcessList, Processes, TopList, Traffic};
 use crate::net::NetInfo;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,7 +59,8 @@ pub struct PanelView {
     /// Internet access as Windows reports it; `None` when unknown.
     pub online: Option<bool>,
     pub net: NetView,
-    /// Top apps by CPU for the CPU flyout; `Off` while the tooltip is closed.
+    /// Top apps by CPU and memory for the details flyout; `Off` while the
+    /// tooltip is closed.
     pub processes: Processes,
 }
 
@@ -211,11 +212,37 @@ pub fn count_text(count: u32) -> Option<String> {
 }
 
 /// Flyout header detail: "by CPU · 214 running", or "by CPU" before data.
-pub fn running_text(running: Option<u32>) -> String {
+pub fn running_text(by: &str, running: Option<u32>) -> String {
     match running {
-        Some(n) => format!("by CPU · {n} running"),
-        None => "by CPU".to_owned(),
+        Some(n) => format!("by {by} · {n} running"),
+        None => format!("by {by}"),
     }
+}
+
+/// Flyout form of an app's memory, binary units: "412 MB" below 1 GB,
+/// "2.14 GB" below 10 GB, "12.3 GB" above. At most 8 characters for any u64.
+pub fn memory_size_text(bytes: u64) -> String {
+    const MIB: f64 = (1u64 << 20) as f64;
+    const GIB: f64 = (1u64 << 30) as f64;
+    let b = bytes as f64;
+    // Decide on the rounded value, so 1023.6 MB reads "1.00 GB", not "1024 MB".
+    if (b / MIB).round() < 1024.0 {
+        format!("{:.0} MB", b / MIB)
+    } else if b / GIB < 9.995 {
+        format!("{:.2} GB", b / GIB)
+    } else if b / GIB < 9999.95 {
+        format!("{:.1} GB", b / GIB)
+    } else {
+        format!("{:.0} GB", (b / GIB).min(999_999.0))
+    }
+}
+
+/// Share of `total` that `bytes` takes, 0–100; 0 for an unknown total.
+pub fn memory_share(bytes: f64, total: u64) -> f32 {
+    if total == 0 || !bytes.is_finite() {
+        return 0.0;
+    }
+    (bytes / total as f64 * 100.0).clamp(0.0, 100.0) as f32
 }
 
 /// Tooltip footer line.
@@ -245,8 +272,35 @@ mod tests {
         assert_eq!(count_text(1), None);
         assert_eq!(count_text(0), None);
         assert_eq!(count_text(14).as_deref(), Some("×14"));
-        assert_eq!(running_text(Some(214)), "by CPU · 214 running");
-        assert_eq!(running_text(None), "by CPU");
+        assert_eq!(running_text("CPU", Some(214)), "by CPU · 214 running");
+        assert_eq!(running_text("CPU", None), "by CPU");
+        assert_eq!(running_text("memory", Some(9)), "by memory · 9 running");
+    }
+
+    #[test]
+    fn memory_sizes() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(memory_size_text(0), "0 MB");
+        assert_eq!(memory_size_text(412 * MIB), "412 MB");
+        assert_eq!(memory_size_text(GIB - 1), "1.00 GB");
+        assert_eq!(memory_size_text(GIB - MIB), "1023 MB");
+        assert_eq!(memory_size_text(GIB), "1.00 GB");
+        assert_eq!(memory_size_text(GIB * 214 / 100), "2.14 GB");
+        assert_eq!(memory_size_text(GIB * 9999 / 1000), "10.0 GB");
+        assert_eq!(memory_size_text(GIB * 123 / 10), "12.3 GB");
+        for b in [0, MIB, GIB, 99 * GIB, 9999 * GIB, u64::MAX] {
+            let s = memory_size_text(b);
+            assert!(s.chars().count() <= 9, "{b}: {s}");
+        }
+        assert!(memory_size_text(99 * GIB).len() <= "00.00 GB".len());
+    }
+
+    #[test]
+    fn memory_shares() {
+        assert_eq!(memory_share(GIB as f64, 0), 0.0);
+        assert_eq!(memory_share(4.0 * GIB as f64, 16 * GIB), 25.0);
+        assert_eq!(memory_share(32.0 * GIB as f64, 16 * GIB), 100.0);
+        assert_eq!(memory_share(f64::NAN, 16 * GIB), 0.0);
     }
 
     #[test]

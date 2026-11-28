@@ -1,11 +1,14 @@
-//! Top apps by CPU for the CPU details flyout (docs/plans/cpu-details.md §5).
+//! Top apps by CPU and by memory for the details flyout
+//! (docs/plans/cpu-details.md §5, docs/plans/ram-details.md §4).
 //!
 //! One `NtQuerySystemInformation(SystemProcessInformation)` call returns every
-//! process with its PID, image name and CPU times: no per-process handles and no
-//! admin rights. CPU shares are the deltas between two calls, divided by the sum
-//! of all deltas including the Idle process (PID 0), which equals the CPU time of
-//! all logical processors. Processes are grouped by image name, as Task Manager
-//! groups them by app. Display names come from the exe's `FileDescription`.
+//! process with its PID, image name, CPU times and private working set: no
+//! per-process handles and no admin rights. CPU shares are the deltas between
+//! two calls, divided by the sum of all deltas including the Idle process
+//! (PID 0), which equals the CPU time of all logical processors. Memory is the
+//! private working set (Task Manager's Memory column) and needs one call only.
+//! Processes are grouped by image name, as Task Manager groups them by app.
+//! Display names come from the exe's `FileDescription`.
 //!
 //! The function is looked up in ntdll at run time, like `connectivity.rs` does;
 //! without it the flyout shows "Process list unavailable".
@@ -30,22 +33,31 @@ use crate::win::OwnedHandle;
 /// Apps listed in the flyout.
 pub const TOP_N: usize = 5;
 
-/// One app (all processes with the same image name).
+/// One app in a top list (all processes with the same image name).
 #[derive(Clone, Debug, PartialEq)]
-pub struct AppCpu {
+pub struct AppUsage {
     pub name: String,
     /// Live processes in the group.
     pub count: u32,
-    /// Share of total machine CPU, 0–100.
-    pub cpu: f32,
+    /// % of all CPU (0–100) in a CPU list, bytes of private working set in a
+    /// memory list.
+    pub value: f64,
+}
+
+/// The heaviest apps by one measure, plus the sum of the rest.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TopList {
+    /// At most `TOP_N`, heaviest first.
+    pub top: Vec<AppUsage>,
+    /// Sum of every other app, in the same unit as `AppUsage::value`.
+    pub others: f64,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ProcessList {
-    /// At most `TOP_N`, busiest first.
-    pub top: Vec<AppCpu>,
-    /// Sum of every other app.
-    pub others: f32,
+    /// `None` until two readings far enough apart give a CPU delta.
+    pub cpu: Option<TopList>,
+    pub memory: TopList,
     /// Processes, without the Idle process.
     pub running: u32,
 }
@@ -56,7 +68,7 @@ pub enum Processes {
     /// Not sampled (the tooltip is closed).
     #[default]
     Off,
-    /// Sampling started; no delta yet.
+    /// Sampling started; no reading yet.
     Measuring,
     Ready(ProcessList),
     /// The system query is missing or failed.
@@ -73,6 +85,8 @@ struct Entry {
     create: i64,
     /// User + kernel time, 100 ns units.
     time: u64,
+    /// Private working set, bytes.
+    private: u64,
     image: String,
 }
 
@@ -83,7 +97,7 @@ struct Ranked {
     /// Up to `NAME_PIDS` PIDs of the group, tried in turn to find the exe path.
     pids: Vec<u32>,
     count: u32,
-    cpu: f32,
+    value: f64,
 }
 
 /// PIDs kept per group for the name lookup (some instances may be protected).
@@ -92,32 +106,28 @@ const NAME_PIDS: usize = 3;
 #[derive(Debug, PartialEq)]
 struct Ranking {
     top: Vec<Ranked>,
-    others: f32,
+    others: f64,
     running: u32,
 }
 
-/// Groups `now` by image name and ranks the groups by CPU time used since
-/// `prev`. `None` when no time passed between the samples (first sample).
-fn rank(prev: &HashMap<Key, u64>, now: &[Entry], n: usize) -> Option<Ranking> {
+/// Groups `now` by lowercase image name (the Idle process, PID 0, left out),
+/// sums `value` per group and ranks the groups: largest first, ties by name.
+/// `scale` turns a group's sum into the reported value.
+fn group_rank(
+    now: &[Entry],
+    n: usize,
+    value: impl Fn(&Entry) -> u64,
+    scale: impl Fn(u64) -> f64,
+) -> Ranking {
     struct Group<'a> {
         image: &'a str,
         pids: Vec<u32>,
         count: u32,
-        delta: u64,
+        sum: u64,
     }
-    let mut total = 0u64;
     let mut running = 0u32;
     let mut groups: HashMap<String, Group> = HashMap::new();
-    for e in now {
-        // New processes count from their second sample; a counter going
-        // backwards counts as zero.
-        let delta = prev
-            .get(&(e.pid, e.create))
-            .map_or(0, |p| e.time.saturating_sub(*p));
-        total += delta;
-        if e.pid == 0 {
-            continue;
-        }
+    for e in now.iter().filter(|e| e.pid != 0) {
         running += 1;
         let g = groups
             .entry(e.image.to_lowercase())
@@ -125,21 +135,20 @@ fn rank(prev: &HashMap<Key, u64>, now: &[Entry], n: usize) -> Option<Ranking> {
                 image: &e.image,
                 pids: Vec::new(),
                 count: 0,
-                delta: 0,
+                sum: 0,
             });
         if g.pids.len() < NAME_PIDS {
             g.pids.push(e.pid);
         }
         g.count += 1;
-        g.delta += delta;
+        g.sum = g.sum.saturating_add(value(e));
     }
-    if total == 0 {
-        return None;
-    }
-    let percent = |d: u64| (d as f64 / total as f64 * 100.0) as f32;
     let mut list: Vec<(String, Group)> = groups.into_iter().collect();
-    list.sort_by(|(ka, a), (kb, b)| b.delta.cmp(&a.delta).then_with(|| ka.cmp(kb)));
-    let others = percent(list.iter().skip(n).map(|(_, g)| g.delta).sum());
+    list.sort_by(|(ka, a), (kb, b)| b.sum.cmp(&a.sum).then_with(|| ka.cmp(kb)));
+    let rest = list
+        .iter()
+        .skip(n)
+        .fold(0u64, |acc, (_, g)| acc.saturating_add(g.sum));
     let top = list
         .into_iter()
         .take(n)
@@ -147,14 +156,38 @@ fn rank(prev: &HashMap<Key, u64>, now: &[Entry], n: usize) -> Option<Ranking> {
             image: g.image.to_owned(),
             pids: g.pids,
             count: g.count,
-            cpu: percent(g.delta),
+            value: scale(g.sum),
         })
         .collect();
-    Some(Ranking {
+    Ranking {
         top,
-        others,
+        others: scale(rest),
         running,
-    })
+    }
+}
+
+/// Ranks apps by the CPU time they used since `prev`, as % of all CPU.
+/// `None` when no time passed between the samples (first sample).
+fn rank(prev: &HashMap<Key, u64>, now: &[Entry], n: usize) -> Option<Ranking> {
+    // New processes count from their second sample; a counter going
+    // backwards counts as zero.
+    let delta = |e: &Entry| {
+        prev.get(&(e.pid, e.create))
+            .map_or(0, |p| e.time.saturating_sub(*p))
+    };
+    // The denominator includes the Idle process: all CPU time that passed.
+    let total = now.iter().map(delta).fold(0u64, u64::saturating_add);
+    if total == 0 {
+        return None;
+    }
+    Some(group_rank(now, n, delta, |d| {
+        d as f64 * 100.0 / total as f64
+    }))
+}
+
+/// Ranks apps by private working set, in bytes.
+fn rank_memory(now: &[Entry], n: usize) -> Ranking {
+    group_rank(now, n, |e| e.private, |b| b as f64)
 }
 
 /// Task Manager names of system processes that a non-elevated process cannot
@@ -243,6 +276,7 @@ fn parse(buf: &[u8]) -> Vec<Entry> {
             pid: raw.unique_process_id as u32,
             create: raw.create_time,
             time: raw.user_time.max(0) as u64 + raw.kernel_time.max(0) as u64,
+            private: raw.working_set_private_size.max(0) as u64,
             image: image_name(&raw.image_name, buf),
         });
         if raw.next_entry_offset == 0 {
@@ -275,7 +309,10 @@ pub struct ProcSampler {
     prev: HashMap<Key, u64>,
     /// When `prev` was read.
     taken: Instant,
-    /// Lowercase image → (display name, last sample it was used).
+    /// Memory list and process count of the last reading, shown until a CPU
+    /// delta is possible.
+    last_memory: Option<(TopList, u32)>,
+    /// Lowercase image → (display name, last reading it was used).
     names: HashMap<String, (String, u64)>,
     tick: u64,
 }
@@ -296,60 +333,90 @@ impl ProcSampler {
             buf: Vec::new(),
             prev: HashMap::new(),
             taken: Instant::now(),
+            last_memory: None,
             names: HashMap::new(),
             tick: 0,
         })
     }
 
     /// Takes the first reading if there is none yet, so the next `sample`
-    /// already has a delta.
+    /// already has a CPU delta and the memory list is ready at once.
     pub fn baseline(&mut self) {
         if self.prev.is_empty() {
             if let Some(entries) = self.read() {
+                self.tick += 1;
+                let memory = rank_memory(&entries, TOP_N);
+                let running = memory.running;
+                let memory = self.named(memory);
+                self.last_memory = Some((memory, running));
                 self.store(&entries);
+                self.forget_old_names();
             }
         }
     }
 
     pub fn sample(&mut self) -> Processes {
-        // Right after the baseline the window is too short for stable shares
-        // (CPU times advance in ~15.6 ms ticks); keep the baseline and wait.
+        // Right after the baseline the window is too short for stable CPU
+        // shares (CPU times advance in ~15.6 ms ticks); keep the baseline and
+        // show its memory list meanwhile.
         if !self.prev.is_empty() && self.taken.elapsed() < MIN_WINDOW {
-            return Processes::Measuring;
+            return match &self.last_memory {
+                Some((memory, running)) => Processes::Ready(ProcessList {
+                    cpu: None,
+                    memory: memory.clone(),
+                    running: *running,
+                }),
+                None => Processes::Measuring,
+            };
         }
         let Some(entries) = self.read() else {
             self.reset();
             return Processes::Unavailable;
         };
-        let ranking = rank(&self.prev, &entries, TOP_N);
-        self.store(&entries);
-        let Some(ranking) = ranking else {
-            return Processes::Measuring;
-        };
         self.tick += 1;
+        let cpu = rank(&self.prev, &entries, TOP_N);
+        let memory = rank_memory(&entries, TOP_N);
+        let running = memory.running;
+        self.store(&entries);
+        let cpu = cpu.map(|r| self.named(r));
+        let memory = self.named(memory);
+        self.last_memory = Some((memory.clone(), running));
+        self.forget_old_names();
+        Processes::Ready(ProcessList {
+            cpu,
+            memory,
+            running,
+        })
+    }
+
+    /// Resolves the display names of a ranking.
+    fn named(&mut self, ranking: Ranking) -> TopList {
         let top = ranking
             .top
             .into_iter()
-            .map(|r| AppCpu {
+            .map(|r| AppUsage {
                 name: self.display_name(&r.image, &r.pids),
                 count: r.count,
-                cpu: r.cpu,
+                value: r.value,
             })
             .collect();
+        TopList {
+            top,
+            others: ranking.others,
+        }
+    }
+
+    fn forget_old_names(&mut self) {
         let tick = self.tick;
         self.names
             .retain(|_, (_, seen)| tick.saturating_sub(*seen) < NAME_TTL);
-        Processes::Ready(ProcessList {
-            top,
-            others: ranking.others,
-            running: ranking.running,
-        })
     }
 
     /// Forgets the previous reading (the next sample starts over) and frees a
     /// large buffer. Called when the tooltip closes.
     pub fn reset(&mut self) {
         self.prev.clear();
+        self.last_memory = None;
         if self.buf.len() * 8 > KEEP_BUF {
             self.buf = Vec::new();
         }
@@ -496,7 +563,15 @@ mod tests {
             pid,
             create,
             time,
+            private: 0,
             image: image.into(),
+        }
+    }
+
+    fn mem(pid: u32, private: u64, image: &str) -> Entry {
+        Entry {
+            private,
+            ..entry(pid, pid as i64, 0, image)
         }
     }
 
@@ -507,6 +582,7 @@ mod tests {
     #[test]
     fn layout_matches_system_struct() {
         assert_eq!(offset_of!(RawEntry, next_entry_offset), 0);
+        assert_eq!(offset_of!(RawEntry, working_set_private_size), 8);
         assert_eq!(offset_of!(RawEntry, create_time), 32);
         assert_eq!(offset_of!(RawEntry, user_time), 40);
         assert_eq!(offset_of!(RawEntry, kernel_time), 48);
@@ -526,8 +602,8 @@ mod tests {
         let r = rank(&before, &now, 5).unwrap();
         assert_eq!(r.running, 2);
         assert_eq!(r.top.len(), 2);
-        assert_eq!((r.top[0].image.as_str(), r.top[0].cpu), ("a.exe", 30.0));
-        assert_eq!((r.top[1].image.as_str(), r.top[1].cpu), ("b.exe", 10.0));
+        assert_eq!((r.top[0].image.as_str(), r.top[0].value), ("a.exe", 30.0));
+        assert_eq!((r.top[1].image.as_str(), r.top[1].value), ("b.exe", 10.0));
         assert_eq!(r.others, 0.0);
     }
 
@@ -542,7 +618,7 @@ mod tests {
         ];
         let r = rank(&before, &now, 5).unwrap();
         assert_eq!(r.top[0].count, 2);
-        assert_eq!(r.top[0].cpu, 30.0);
+        assert_eq!(r.top[0].value, 30.0);
         assert_eq!(r.top[1].image, "code.exe");
         assert_eq!(r.top[1].count, 1);
     }
@@ -559,7 +635,45 @@ mod tests {
         ];
         let r = rank(&before, &now, 5).unwrap();
         assert_eq!(r.running, 3);
-        assert!(r.top.iter().all(|t| t.cpu == 0.0));
+        assert!(r.top.iter().all(|t| t.value == 0.0));
+    }
+
+    #[test]
+    fn memory_ranks_by_private_working_set() {
+        const MIB: u64 = 1 << 20;
+        let now = [
+            mem(0, 999 * MIB, ""), // Idle: never listed
+            mem(1, 300 * MIB, "msedge.exe"),
+            mem(2, 200 * MIB, "MSEdge.exe"),
+            mem(3, 400 * MIB, "code.exe"),
+            mem(4, 100 * MIB, "b.exe"),
+            mem(5, 100 * MIB, "a.exe"),
+            mem(6, 50 * MIB, "c.exe"),
+        ];
+        let r = rank_memory(&now, 3);
+        assert_eq!(r.running, 6);
+        let top: Vec<_> = r
+            .top
+            .iter()
+            .map(|t| (t.image.as_str(), t.count, t.value))
+            .collect();
+        assert_eq!(
+            top,
+            [
+                ("msedge.exe", 2, (500 * MIB) as f64),
+                ("code.exe", 1, (400 * MIB) as f64),
+                ("a.exe", 1, (100 * MIB) as f64), // tie with b.exe: by name
+            ]
+        );
+        assert_eq!(r.others, (150 * MIB) as f64);
+    }
+
+    #[test]
+    fn memory_ranking_of_nothing_is_empty() {
+        let r = rank_memory(&[mem(0, 5, "")], 5);
+        assert_eq!(r.running, 0);
+        assert!(r.top.is_empty());
+        assert_eq!(r.others, 0.0);
     }
 
     #[test]
@@ -624,6 +738,7 @@ mod tests {
             second.unique_process_id = 42;
             second.create_time = 99;
             second.user_time = 5;
+            second.working_set_private_size = 4096;
             second.image_name = UnicodeString {
                 length: (name.len() * 2) as u16,
                 maximum_length: (name.len() * 2) as u16,
@@ -634,7 +749,11 @@ mod tests {
         // SAFETY: views the whole u64 buffer as bytes.
         let bytes = unsafe { std::slice::from_raw_parts(base as *const u8, buf.len() * 8) };
         let entries = parse(bytes);
-        assert_eq!(entries, [entry(0, 0, 10, ""), entry(42, 99, 5, "app.exe")]);
+        let second = Entry {
+            private: 4096,
+            ..entry(42, 99, 5, "app.exe")
+        };
+        assert_eq!(entries, [entry(0, 0, 10, ""), second]);
     }
 
     #[test]
@@ -661,6 +780,8 @@ mod live {
         std::thread::sleep(std::time::Duration::from_secs(1));
         let p = s.sample();
         println!("{p:#?}");
-        assert!(matches!(p, super::Processes::Ready(ref l) if l.running > 10 && !l.top.is_empty()));
+        assert!(matches!(p, super::Processes::Ready(ref l)
+            if l.running > 10 && l.cpu.as_ref().is_some_and(|c| !c.top.is_empty())
+                && !l.memory.top.is_empty()));
     }
 }

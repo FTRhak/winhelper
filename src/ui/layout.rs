@@ -104,19 +104,44 @@ pub const TIP_SEP2: i32 = TIP_NET_ROW0
 pub const TIP_FOOTER: i32 = TIP_SEP2 + 1 + TIP_SECTION_GAP;
 pub const TIP_HEIGHT: i32 = TIP_FOOTER + TIP_FOOTER_H + TIP_PAD_Y;
 
-/// Hover highlight of the CPU row: how far it reaches past the row's content.
+/// Hover highlight of a detail row: how far it reaches past the row's content.
 pub const ROW_HOT_X: i32 = 6;
 pub const ROW_HOT_Y: i32 = 5;
 pub const ROW_HOT_RADIUS: i32 = 4;
 
-// ---- CPU flyout --------------------------------------------------------------
+/// A tooltip metric row that opens the details flyout when the cursor rests on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DetailRow {
+    Cpu,
+    Ram,
+}
+
+impl DetailRow {
+    /// Position among the tooltip's metric rows (CPU, RAM, GPU, Disk).
+    pub fn index(self) -> i32 {
+        match self {
+            DetailRow::Cpu => 0,
+            DetailRow::Ram => 1,
+        }
+    }
+
+    /// Top of the row's content, relative to the tooltip's top edge.
+    pub fn top(self) -> i32 {
+        TIP_METRIC0 + self.index() * TIP_METRIC_STEP
+    }
+}
+
+/// Hover checks run in this order; CPU wins the 2 px where the hot rects meet.
+pub const DETAIL_ROWS: [DetailRow; 2] = [DetailRow::Cpu, DetailRow::Ram];
+
+// ---- Details flyout ----------------------------------------------------------
 
 pub const FLY_WIDTH: i32 = 248;
 pub const FLY_PAD_X: i32 = 14;
 pub const FLY_PAD_Y: i32 = 12;
 /// Gap between the tooltip and the flyout.
 pub const FLY_GAP: i32 = 6;
-/// The flyout's top sits this far above the CPU row's top.
+/// The flyout's top sits this far above the top of the row it belongs to.
 pub const FLY_ALIGN: i32 = 9;
 pub const FLY_HEADER_H: i32 = 13;
 pub const FLY_SECTION_GAP: i32 = 10;
@@ -178,7 +203,12 @@ pub fn tip_origin(panel: &RECT, work: &RECT, width: i32, height: i32, gap: i32) 
     POINT { x, y }
 }
 
-/// Top-left of the CPU flyout: `gap` px right of the tooltip, its top
+/// Flyout top relative to the tooltip top, so its header lines up with `row`.
+pub fn flyout_top_offset(row: DetailRow) -> i32 {
+    row.top() - FLY_ALIGN
+}
+
+/// Top-left of the details flyout: `gap` px right of the tooltip, its top
 /// `top_offset` px below the tooltip's top; flipped to the left of the tooltip
 /// when the right side would leave the work area, and kept inside it.
 pub fn flyout_origin(
@@ -204,14 +234,15 @@ pub fn flyout_origin(
     POINT { x, y }
 }
 
-/// Screen rect of the tooltip's CPU row, including its hover highlight margin.
-pub fn cpu_row_rect(tip: &RECT, dpi: u32) -> RECT {
+/// Screen rect of a tooltip detail row, including its hover highlight margin.
+pub fn detail_row_rect(tip: &RECT, row: DetailRow, dpi: u32) -> RECT {
     let v = |px| scale(px, dpi);
+    let top = row.top();
     RECT {
         left: tip.left + v(TIP_PAD_X - ROW_HOT_X),
-        top: tip.top + v(TIP_METRIC0 - ROW_HOT_Y),
+        top: tip.top + v(top - ROW_HOT_Y),
         right: tip.left + v(TIP_WIDTH - TIP_PAD_X + ROW_HOT_X),
-        bottom: tip.top + v(TIP_METRIC0 + TIP_METRIC_H + ROW_HOT_Y),
+        bottom: tip.top + v(top + TIP_METRIC_H + ROW_HOT_Y),
     }
 }
 
@@ -265,8 +296,8 @@ pub enum HoverSpot {
     Outside,
     Strip,
     Tip,
-    /// The tooltip's CPU row (opens the flyout).
-    CpuRow,
+    /// A tooltip detail row (opens the flyout for that row).
+    Row(DetailRow),
     Flyout,
 }
 
@@ -277,8 +308,11 @@ pub fn hover_spot(pt: POINT, r: &HoverRects, dpi: u32) -> HoverSpot {
         }
     }
     if let Some(tip) = &r.tip {
-        if contains(&cpu_row_rect(tip, dpi), pt) {
-            return HoverSpot::CpuRow;
+        if let Some(row) = DETAIL_ROWS
+            .into_iter()
+            .find(|&row| contains(&detail_row_rect(tip, row, dpi), pt))
+        {
+            return HoverSpot::Row(row);
         }
         if contains(tip, pt) || contains(&v_bridge(&r.strip, tip), pt) {
             return HoverSpot::Tip;
@@ -368,8 +402,9 @@ mod tests {
         assert_eq!(FLY_OTHERS, 202);
         assert_eq!(FLY_FOOTER, 227);
         assert_eq!(FLY_HEIGHT, 254);
-        // Flyout top 24 px below the tooltip top, as on the board.
-        assert_eq!(TIP_METRIC0 - FLY_ALIGN, 24);
+        // Flyout top 24 / 55 px below the tooltip top, as on the board.
+        assert_eq!(flyout_top_offset(DetailRow::Cpu), 24);
+        assert_eq!(flyout_top_offset(DetailRow::Ram), 55);
     }
 
     #[test]
@@ -398,11 +433,25 @@ mod tests {
     }
 
     #[test]
-    fn cpu_row_rect_covers_the_row_and_its_highlight() {
+    fn detail_row_rects_cover_the_row_and_its_highlight() {
         let tip = rect(100, 52, 364, 408);
-        assert_eq!(cpu_row_rect(&tip, 96), rect(108, 80, 356, 113));
-        let at_150 = cpu_row_rect(&rect(0, 0, 396, 534), 144);
-        assert_eq!(at_150, rect(12, 42, 384, 92));
+        assert_eq!(
+            detail_row_rect(&tip, DetailRow::Cpu, 96),
+            rect(108, 80, 356, 113)
+        );
+        assert_eq!(
+            detail_row_rect(&tip, DetailRow::Ram, 96),
+            rect(108, 111, 356, 144)
+        );
+        let at_150 = rect(0, 0, 396, 534);
+        assert_eq!(
+            detail_row_rect(&at_150, DetailRow::Cpu, 144),
+            rect(12, 42, 384, 92)
+        );
+        assert_eq!(
+            detail_row_rect(&at_150, DetailRow::Ram, 144),
+            rect(12, 89, 384, 138)
+        );
     }
 
     fn spots() -> HoverRects {
@@ -422,12 +471,29 @@ mod tests {
         assert_eq!(at(565, 30), HoverSpot::Strip); // close button
         assert_eq!(at(200, 49), HoverSpot::Tip); // strip ↔ tooltip gap
         assert_eq!(at(200, 200), HoverSpot::Tip);
-        assert_eq!(at(200, 90), HoverSpot::CpuRow);
+        assert_eq!(at(200, 90), HoverSpot::Row(DetailRow::Cpu));
+        assert_eq!(at(200, 125), HoverSpot::Row(DetailRow::Ram));
+        assert_eq!(at(200, 112), HoverSpot::Row(DetailRow::Cpu)); // hot rects meet: CPU wins
+        assert_eq!(at(200, 113), HoverSpot::Row(DetailRow::Ram));
+        assert_eq!(at(200, 150), HoverSpot::Tip); // GPU row
         assert_eq!(at(367, 90), HoverSpot::Flyout); // tooltip ↔ flyout gap
         assert_eq!(at(500, 300), HoverSpot::Flyout);
         assert_eq!(at(367, 60), HoverSpot::Outside); // gap above the flyout
         assert_eq!(at(500, 350), HoverSpot::Outside);
         assert_eq!(at(700, 30), HoverSpot::Outside);
+    }
+
+    #[test]
+    fn ram_flyout_bridge_follows_its_position() {
+        // RAM flyout: 55 px below the tooltip top.
+        let r = HoverRects {
+            flyout: Some(rect(370, 107, 618, 361)),
+            ..spots()
+        };
+        let at = |x, y| hover_spot(POINT { x, y }, &r, 96);
+        assert_eq!(at(367, 120), HoverSpot::Flyout);
+        assert_eq!(at(367, 90), HoverSpot::Outside); // above the RAM flyout
+        assert_eq!(at(200, 90), HoverSpot::Row(DetailRow::Cpu));
     }
 
     #[test]

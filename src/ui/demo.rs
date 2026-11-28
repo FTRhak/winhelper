@@ -6,7 +6,9 @@
 //! release builds.
 
 use super::theme::Theme;
-use super::view::{AppCpu, Disk, Memory, NetView, PanelView, ProcessList, Processes, Traffic};
+use super::view::{
+    AppUsage, Disk, Memory, NetView, PanelView, ProcessList, Processes, TopList, Traffic,
+};
 
 const GIB: u64 = 1 << 30;
 const KIB: f64 = 1024.0;
@@ -20,18 +22,31 @@ pub fn theme_override() -> Option<Theme> {
     }
 }
 
-/// Top apps for the CPU flyout: `(name, processes, % CPU)`.
-fn processes(apps: &[(&str, u32, f32)], others: f32, running: u32) -> Processes {
-    Processes::Ready(ProcessList {
+/// A flyout list from `(name, processes, value)`: % CPU, or MiB for memory
+/// (`unit` turns them into the stored unit).
+fn top_list(apps: &[(&str, u32, f64)], others: f64, unit: f64) -> TopList {
+    TopList {
         top: apps
             .iter()
-            .map(|&(name, count, cpu)| AppCpu {
+            .map(|&(name, count, value)| AppUsage {
                 name: name.into(),
                 count,
-                cpu,
+                value: value * unit,
             })
             .collect(),
-        others,
+        others: others * unit,
+    }
+}
+
+/// Flyout data: top apps by CPU (%) and by memory (MiB).
+fn processes(
+    cpu: (&[(&str, u32, f64)], f64),
+    memory: (&[(&str, u32, f64)], f64),
+    running: u32,
+) -> Processes {
+    Processes::Ready(ProcessList {
+        cpu: Some(top_list(cpu.0, cpu.1, 1.0)),
+        memory: top_list(memory.0, memory.1, MIB),
         running,
     })
 }
@@ -69,14 +84,26 @@ pub fn view() -> Option<PanelView> {
             online: Some(true),
             net,
             processes: processes(
-                &[
-                    ("Shader Compiler", 12, 63.4),
-                    ("Microsoft Edge", 14, 11.2),
-                    ("Visual Studio Code", 9, 6.5),
-                    ("Antimalware Service Executable", 1, 4.1),
-                    ("Desktop Window Manager", 1, 2.0),
-                ],
-                3.8,
+                (
+                    &[
+                        ("Shader Compiler", 12, 63.4),
+                        ("Microsoft Edge", 14, 11.2),
+                        ("Visual Studio Code", 9, 6.5),
+                        ("Antimalware Service Executable", 1, 4.1),
+                        ("Desktop Window Manager", 1, 2.0),
+                    ],
+                    3.8,
+                ),
+                (
+                    &[
+                        ("Shader Compiler", 12, 10_240.0),
+                        ("Microsoft Edge", 14, 2_314.0),
+                        ("Visual Studio Code", 9, 1_413.0),
+                        ("Antimalware Service Executable", 1, 412.0),
+                        ("Desktop Window Manager", 1, 286.0),
+                    ],
+                    2_150.0,
+                ),
                 231,
             ),
         },
@@ -99,8 +126,17 @@ pub fn view() -> Option<PanelView> {
                 ..net
             },
             processes: processes(
-                &[("System", 1, 1.6), ("Desktop Window Manager", 1, 0.9)],
-                4.5,
+                (
+                    &[("System", 1, 1.6), ("Desktop Window Manager", 1, 0.9)],
+                    4.5,
+                ),
+                (
+                    &[
+                        ("Windows Explorer", 1, 168.0),
+                        ("Desktop Window Manager", 1, 141.0),
+                    ],
+                    3_890.0,
+                ),
                 188,
             ),
         },
@@ -122,14 +158,26 @@ pub fn view() -> Option<PanelView> {
             online: Some(true),
             net,
             processes: processes(
-                &[
-                    ("Microsoft Edge", 14, 9.8),
-                    ("Visual Studio Code", 9, 7.1),
-                    ("System", 1, 4.2),
-                    ("Antimalware Service", 1, 3.6),
-                    ("Desktop Window Manager", 1, 2.4),
-                ],
-                14.9,
+                (
+                    &[
+                        ("Microsoft Edge", 14, 9.8),
+                        ("Visual Studio Code", 9, 7.1),
+                        ("System", 1, 4.2),
+                        ("Antimalware Service", 1, 3.6),
+                        ("Desktop Window Manager", 1, 2.4),
+                    ],
+                    14.9,
+                ),
+                (
+                    &[
+                        ("Microsoft Edge", 14, 2_191.0),    // 2.14 GB
+                        ("Visual Studio Code", 9, 1_413.0), // 1.38 GB
+                        ("Antimalware Service", 1, 412.0),
+                        ("Desktop Window Manager", 1, 286.0),
+                        ("Windows Explorer", 1, 178.0),
+                    ],
+                    4_710.0, // 4.60 GB
+                ),
                 214,
             ),
         },

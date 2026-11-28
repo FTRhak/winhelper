@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use windows::Win32::Foundation::HWND;
 
+use super::layout::DetailRow;
 use super::paint::Fonts;
 use super::theme::Theme;
 use super::view::PanelView;
@@ -31,15 +32,17 @@ pub struct Ui {
     pub hover_since: Option<Instant>,
     /// The tooltip is visible.
     pub tip_shown: bool,
-    /// CPU flyout popup (top apps by CPU), opened from the tooltip's CPU row.
+    /// Details flyout popup (top apps by CPU or memory), opened from a
+    /// tooltip detail row.
     pub flyout: HWND,
-    pub flyout_shown: bool,
-    /// When the cursor entered the tooltip's CPU row; `None` while outside it.
-    pub cpu_row_since: Option<Instant>,
-    /// Last poll that found the cursor on the CPU row or the flyout.
+    /// The row whose flyout is open; `None` while it is hidden.
+    pub flyout_row: Option<DetailRow>,
+    /// The detail row the cursor rests on and since when; `None` while on none.
+    pub row_since: Option<(DetailRow, Instant)>,
+    /// Last poll that found the cursor on a detail row or the flyout.
     pub flyout_last_inside: Option<Instant>,
-    /// The tooltip draws the CPU row highlight (row hovered or flyout open).
-    pub cpu_row_hot: bool,
+    /// The row the tooltip highlights (hovered, else the open flyout's row).
+    pub hot_row: Option<DetailRow>,
     /// Cursor is over the close button itself.
     pub close_hovered: bool,
     /// The panel is the active (foreground) window.

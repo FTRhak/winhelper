@@ -60,7 +60,8 @@ Behavior:
 - Drag anywhere to move. Position is saved and restored on next launch.
 - Hovering the strip lightens its border and shows a 22 px close button 6 px beside it, vertically centered (flipped to the left near the work-area edge). Clicking it hides the strip to the tray; Exit stays in the menu.
 - The tooltip opens after 400 ms of hover, below the strip (above it near the bottom of the work area, shifted to stay inside it horizontally). It follows the strip when dragged and refreshes live while open. It stays open while the cursor is on it (the 6 px gap to the strip counts too), never takes focus, and right-clicking it opens the context menu. It closes when the cursor leaves the strip, close button, tooltip and flyout, or when the context menu opens.
-- **CPU details flyout** (spec: [plans/cpu-details.md](plans/cpu-details.md)): resting 300 ms on the tooltip's CPU row highlights the row and opens a 248 × 254 flyout beside the tooltip (right of it, flipped left near the work-area edge). It lists the top 5 apps by CPU, grouped by app like Task Manager's Processes tab (name, ×N process count, share of total CPU with a load-colored bar), the sum of all other apps and the number of running processes, refreshed every second. It closes 200 ms after the cursor leaves both the CPU row and the flyout.
+- **CPU details flyout** (spec: [plans/cpu-details.md](plans/cpu-details.md)): resting 300 ms on the tooltip's CPU row highlights the row and opens a 248 × 254 flyout beside the tooltip (right of it, flipped left near the work-area edge). It lists the top 5 apps by CPU, grouped by app like Task Manager's Processes tab (name, ×N process count, share of total CPU with a load-colored bar), the sum of all other apps and the number of running processes, refreshed every second. It closes 200 ms after the cursor leaves the detail rows (CPU, RAM) and the flyout.
+- **RAM details flyout** (spec: [plans/ram-details.md](plans/ram-details.md)): the same popup, opened from the RAM row and lined up with it (55 px below the tooltip top instead of 24). It lists the top 5 apps by private working set ("2.14 GB", "412 MB"; bar = share of installed RAM, load-colored) and the other apps' total. Its list is ready as soon as the tooltip opens (no "Measuring…"). With the flyout open, resting 300 ms on the other detail row switches it to that row without closing it.
 - Icons are Segoe MDL2 Assets glyphs (also in Segoe Fluent Icons): CPU `E950`, RAM `E964`, GPU `E7F4`, disk `EDA2`, globe `E774`, arrows `E74B` / `E74A`. Numbers sit in fixed-width slots so the strip never shifts.
 - Temperatures (°C) follow the CPU / GPU percentage, dimmed like a unit: amber at 75–89 °C, red at 90 °C and up. Without a readable sensor the temperature and its slot are left out; the strip resizes (keeping its right edge) when a sensor appears or disappears.
 - Disk shows active time with the same load colors; the tooltip adds read / write per second over all physical disks, both in the unit of the larger rate.
@@ -121,7 +122,7 @@ Behavior:
 ```
 
 - **UI thread** owns the window and only paints. It never blocks on I/O.
-- **Metrics thread** samples CPU / RAM / GPU, network throughput and internet connectivity every 1 s while the panel is focused or hovered and every 10 s otherwise (the first sample always comes after 1 s). While the tooltip is open (`Sampler::set_detail`) it also ranks processes by CPU for the CPU flyout (§5.7), and never otherwise. When Windows reports internet access again after being offline, the UI asks the network thread for a new IP lookup. It writes a `MetricsSnapshot` into shared state, then posts `WM_APP_METRICS`, which leads to `InvalidateRect`. The UI flips the rate via `Sampler::set_active`; becoming active wakes the thread so it samples at once if the last sample is ≥ 1 s old. Samples are never closer than 1 s, so CPU/GPU deltas stay meaningful.
+- **Metrics thread** samples CPU / RAM / GPU, network throughput and internet connectivity every 1 s while the panel is focused or hovered and every 10 s otherwise (the first sample always comes after 1 s). While the tooltip is open (`Sampler::set_detail`) it also ranks processes by CPU and by memory for the details flyout (§5.7), and never otherwise. When Windows reports internet access again after being offline, the UI asks the network thread for a new IP lookup. It writes a `MetricsSnapshot` into shared state, then posts `WM_APP_METRICS`, which leads to `InvalidateRect`. The UI flips the rate via `Sampler::set_active`; becoming active wakes the thread so it samples at once if the last sample is ≥ 1 s old. Samples are never closer than 1 s, so CPU/GPU deltas stay meaningful.
 - **Network thread** waits on a channel or event (startup, timer, network change callback, or "Refresh" menu command), performs the HTTP lookup with a timeout, and posts `WM_APP_NETINFO`.
 - Shutdown: a shared `AtomicBool` stop flag plus an event to wake the workers. The threads are joined in `WM_DESTROY`.
 
@@ -142,7 +143,7 @@ winhelper/
    │  ├─ window.rs          # strip class, WndProc, drag, hover, DPI, theme changes
    │  ├─ close_button.rs    # hover close popup owned by the strip
    │  ├─ tooltip.rs         # detail tooltip popup owned by the strip
-   │  ├─ flyout.rs          # CPU details flyout (top apps by CPU) beside the tooltip
+   │  ├─ flyout.rs          # details flyout (top apps by CPU or memory) beside the tooltip
    │  ├─ state.rs           # UI-thread state shared by the window procedures
    │  ├─ view.rs            # PanelView model + value formatting
    │  ├─ layout.rs          # design metrics, popup placement and hover-zone math
@@ -254,13 +255,14 @@ ipwho.is is primary because it returns the country name, which the "City, Countr
 - **Internet status**: `GetNetworkConnectivityHint` → `InternetAccess` / `ConstrainedInternetAccess` = online, `None` / `LocalAccess` = offline, `Unknown` / `Hidden` = unknown. The function exists from Windows 10 2004, so it is resolved with `GetProcAddress`; when it is missing or the level is unknown, the status falls back to the last IP lookup (stale = offline, a known IP = online).
 - The offline → online transition triggers a public IP lookup (a cheap stand-in for the planned `NotifyIpInterfaceChange` trigger).
 
-### 5.7 Top apps by CPU (CPU flyout)
+### 5.7 Top apps by CPU and memory (details flyout)
 
-Full spec: [plans/cpu-details.md](plans/cpu-details.md).
+Full specs: [plans/cpu-details.md](plans/cpu-details.md), [plans/ram-details.md](plans/ram-details.md).
 
 - `NtQuerySystemInformation(SystemProcessInformation)`, resolved from ntdll at run time: one call returns every process with PID, image name, create time and user + kernel time. No per-process handles, no admin. PDH `\Process(*)` was rejected (PID-less `name#N` instances, slow enumeration).
 - Processes are keyed by PID + create time (a reused PID is not mixed up). An app's share = its user + kernel time delta / the sum of all deltas **including the Idle process**, which equals the CPU time of all logical processors; this matches Task Manager's Processes tab. New processes count from their second sample.
 - Grouped by lowercase image name (`svchost.exe` is one "Service Host" row; Task Manager splits it by service). Display name = the exe's `FileDescription` (`QueryFullProcessImageNameW` + version resource, cached per image), else a built-in name for protected system processes (`dwm.exe` → "Desktop Window Manager"), else the image without ".exe".
+- Memory: the same call's `WorkingSetPrivateSize` (private working set, Task Manager's Memory column), summed per app group the same way; no delta, so the baseline reading already gives the RAM list. Commit size and per-process `K32GetProcessMemoryInfo` were rejected (not what Task Manager shows; a handle per process). Kernel pseudo-processes such as "Memory Compression" are listed like any other.
 - Runs only while the tooltip is open: a baseline is taken when it opens, so the flyout usually has data on the first regular sample. The buffer (512 KB, grows up to 4 MB) is freed above 1 MB when the tooltip closes.
 
 ---
@@ -352,7 +354,8 @@ Targets: `x86_64-pc-windows-msvc` (primary) and `aarch64-pc-windows-msvc` (optio
   - Run offline; the app should keep running and show stale or N/A values, a red globe and grayed rates; reconnecting should turn the dot green and refresh the IP
   - Compare download / upload speed with Task Manager's Ethernet / Wi-Fi graphs during a large download, also with a VPN connected (no double counting)
   - Hover the strip near each screen edge: the tooltip opens after ~400 ms, flips above at the bottom edge, stays on screen, follows a drag, and hides when the cursor leaves or the menu opens
-  - CPU flyout: move strip → tooltip → CPU row → flyout, also diagonally; nothing closes on the way. Moving to the RAM row closes the flyout after ~200 ms; leaving everything closes both popups. With the strip at the right edge the flyout flips left; at the bottom edge (tooltip above) it stays on screen. Right-clicking the tooltip or flyout opens the menu and closes both
+  - CPU flyout: move strip → tooltip → CPU row → flyout, also diagonally; nothing closes on the way. Moving to the GPU row closes the flyout after ~200 ms; leaving everything closes both popups.
+  - RAM flyout: resting on the RAM row opens it with data at once, lined up with the row; CPU row ↔ RAM row switches the open flyout (moving ~31 px) without closing or flickering; diagonal RAM row → flyout keeps it open. Compare with Task Manager → Processes (Memory column, grouped) within a few percent; allocate ~2 GB in a test app and watch it climb (amber past 60 % of RAM) With the strip at the right edge the flyout flips left; at the bottom edge (tooltip above) it stays on screen. Right-clicking the tooltip or flyout opens the menu and closes both
   - Compare the flyout's top apps with Task Manager → Processes (CPU column, grouped) under load: same order, values within ~1–2 points; elevated / protected processes (`MsMpEng`, `System`, `dwm`) appear with sensible names in a non-elevated WinHelper
   - Idle CPU / RAM with the tooltip closed for a minute (no process sampling), and CPU with the flyout open
   - Test multi-monitor and mixed DPI (100 % / 150 %): drag between monitors and check that rendering stays crisp
@@ -379,5 +382,5 @@ Targets: `x86_64-pc-windows-msvc` (primary) and `aarch64-pc-windows-msvc` (optio
 - Sparkline history (last 60 s) for each metric, in the tooltip
 - Disk free space
 - Per-core CPU temperature (needs a vendor driver; the ACPI zone reading is what v1 shows)
-- CPU flyout: real app icons (`SHGetFileInfoW`), per-service split of `svchost.exe`, the same flyout for RAM / GPU / Disk
+- Details flyout: real app icons (`SHGetFileInfoW`), per-service split of `svchost.exe`, the same flyout for GPU / Disk (`DetailRow` + `FlyoutKind` are ready for more rows)
 - Click-through mode (`WS_EX_TRANSPARENT`) for gaming overlays

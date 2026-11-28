@@ -1,7 +1,8 @@
-//! CPU flyout: a popup owned by the strip, shown beside the detail tooltip
-//! after the cursor rests on the tooltip's CPU row for `DELAY`. It lists the
-//! top apps by CPU (docs/plans/cpu-details.md). Like the tooltip it never
-//! activates; it takes the mouse so the cursor can rest on it.
+//! Details flyout: a popup owned by the strip, shown beside the detail tooltip
+//! after the cursor rests on one of the tooltip's detail rows for `DELAY`. It
+//! lists the top apps by CPU (CPU row, docs/plans/cpu-details.md) or by memory
+//! (RAM row, docs/plans/ram-details.md), lined up with that row. Like the
+//! tooltip it never activates; it takes the mouse so the cursor can rest on it.
 
 use std::time::Duration;
 
@@ -19,16 +20,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::gdi::{BackBuffer, PaintGuard};
-use super::layout::{flyout_origin, FLY_ALIGN, FLY_GAP, FLY_HEIGHT, FLY_WIDTH, TIP_METRIC0};
+use super::layout::{flyout_origin, flyout_top_offset, DetailRow, FLY_GAP, FLY_HEIGHT, FLY_WIDTH};
 use super::paint::FlyoutPaint;
 use super::{scale, state, window};
 
 const CLASS_NAME: PCWSTR = w!("WinHelper.Flyout");
 
-/// Rest time on the CPU row before the flyout opens.
+/// Rest time on a detail row before the flyout opens (or switches to it).
 pub const DELAY: Duration = Duration::from_millis(300);
-/// Time outside the row and the flyout before it closes, so a diagonal move
-/// from the row to the flyout does not close it.
+/// Time outside the detail rows and the flyout before it closes, so a
+/// diagonal move from a row to the flyout does not close it.
 pub const GRACE: Duration = Duration::from_millis(200);
 
 pub fn create(instance: HINSTANCE, owner: HWND) -> Result<HWND> {
@@ -49,7 +50,7 @@ pub fn create(instance: HINSTANCE, owner: HWND) -> Result<HWND> {
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
             CLASS_NAME,
-            w!("WinHelper CPU details"),
+            w!("WinHelper details"),
             WS_POPUP,
             0,
             0,
@@ -70,8 +71,9 @@ fn size(dpi: u32) -> (i32, i32) {
     (scale(FLY_WIDTH, dpi), scale(FLY_HEIGHT, dpi))
 }
 
-/// Places the flyout beside the tooltip and shows it (or just moves it).
-pub fn show_beside(flyout: HWND, tip: HWND, dpi: u32) {
+/// Places the flyout beside the tooltip, lined up with `row`, and shows it
+/// (or just moves and repaints it).
+pub fn show_beside(flyout: HWND, tip: HWND, row: DetailRow, dpi: u32) {
     let (w, h) = size(dpi);
     // SAFETY: both windows belong to this thread.
     unsafe {
@@ -91,7 +93,7 @@ pub fn show_beside(flyout: HWND, tip: HWND, dpi: u32) {
             w,
             h,
             scale(FLY_GAP, dpi),
-            scale(TIP_METRIC0 - FLY_ALIGN, dpi),
+            scale(flyout_top_offset(row), dpi),
         );
         let _ = SetWindowPos(
             flyout,
@@ -120,6 +122,9 @@ fn on_paint(hwnd: HWND) {
         return;
     }
     state::with(|ui| {
+        let Some(row) = ui.flyout_row else {
+            return;
+        };
         let (width, height) = size(ui.dpi);
         let Some(buffer) = BackBuffer::new(guard.hdc, width, height) else {
             return;
@@ -130,7 +135,9 @@ fn on_paint(hwnd: HWND) {
             dpi: ui.dpi,
             palette: ui.theme.palette(),
             fonts: &ui.fonts,
+            row,
             processes: &ui.view.processes,
+            ram_total: ui.view.ram.map(|m| m.total),
         }
         .draw(buffer.dc);
         buffer.blit(guard.hdc);

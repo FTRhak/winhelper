@@ -5,7 +5,8 @@
 //! `MetricsSnapshot` in shared state and posts `WM_APP_METRICS` to the panel.
 //! It samples every `FAST_INTERVAL` while the panel is active (focused or
 //! hovered) and every `SLOW_INTERVAL` otherwise. While the detail tooltip is
-//! open (`Sampler::set_detail`) it also ranks apps by CPU for the CPU flyout.
+//! open (`Sampler::set_detail`) it also ranks apps by CPU and by memory for
+//! the details flyout.
 
 mod connectivity;
 mod cpu;
@@ -28,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::win::Event;
 pub use disk::Disk;
 pub use memory::Memory;
-pub use process::{AppCpu, ProcessList, Processes};
+pub use process::{AppUsage, ProcessList, Processes, TopList};
 pub use traffic::Traffic;
 
 /// Posted to the panel when a new snapshot is ready; fetch it with `Sampler::take_latest`.
@@ -54,7 +55,7 @@ pub struct MetricsSnapshot {
     pub traffic: Option<Traffic>,
     /// Internet access per Windows; `None` when unknown.
     pub online: Option<bool>,
-    /// Top apps by CPU; `Off` unless the detail tooltip is open.
+    /// Top apps by CPU and memory; `Off` unless the detail tooltip is open.
     pub processes: Processes,
 }
 

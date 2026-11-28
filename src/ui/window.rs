@@ -1,5 +1,5 @@
 //! Strip window: class, WndProc, dragging, hover / close button / detail
-//! tooltip / CPU flyout, tray, theme and DPI handling.
+//! tooltip / details flyout, tray, theme and DPI handling.
 
 use std::time::Instant;
 
@@ -29,7 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use super::close_button::{self, WM_APP_HIDE_PANEL};
 use super::flyout;
 use super::gdi::{BackBuffer, PaintGuard};
-use super::layout::{hover_spot, strip_width, HoverRects, HoverSpot, STRIP_HEIGHT};
+use super::layout::{hover_spot, strip_width, DetailRow, HoverRects, HoverSpot, STRIP_HEIGHT};
 use super::menu::{self, Command, MenuState};
 use super::paint::{Fonts, StripPaint};
 use super::scale;
@@ -135,10 +135,10 @@ pub fn create() -> Result<HWND> {
             hover_since: None,
             tip_shown: false,
             flyout: fly,
-            flyout_shown: false,
-            cpu_row_since: None,
+            flyout_row: None,
+            row_since: None,
             flyout_last_inside: None,
-            cpu_row_hot: false,
+            hot_row: None,
             close_hovered: false,
             focused: false,
             sampler,
@@ -185,7 +185,7 @@ fn demo_view() -> Option<PanelView> {
 }
 
 /// Samples every second while the panel is focused or hovered, every ten
-/// seconds otherwise; ranks processes while the tooltip is open (the CPU flyout
+/// seconds otherwise; ranks processes while the tooltip is open (the flyout
 /// can only open from it). Safe to call inside `state::with` (no window calls).
 fn update_sampling(ui: &Ui) {
     if let Some(sampler) = &ui.sampler {
@@ -219,7 +219,7 @@ fn on_metrics(hwnd: HWND) {
         }
         let resized = (before.cpu_temp.is_some(), before.gpu_temp.is_some())
             != (v.cpu_temp.is_some(), v.gpu_temp.is_some());
-        let flyout = ui.flyout_shown.then_some(ui.flyout);
+        let flyout = ui.flyout_row.is_some().then_some(ui.flyout);
         (before != *v).then_some((ui.tip, flyout, resized))
     });
     if let Some(Some((tip, flyout, resized))) = changed {
@@ -410,12 +410,12 @@ fn on_hover(hwnd: HWND) {
     }
 }
 
-/// Forgets the CPU flyout state (inside `state::with`); the caller hides it.
+/// Forgets the flyout state (inside `state::with`); the caller hides it.
 fn reset_flyout(ui: &mut Ui) {
-    ui.flyout_shown = false;
-    ui.cpu_row_since = None;
+    ui.flyout_row = None;
+    ui.row_since = None;
     ui.flyout_last_inside = None;
-    ui.cpu_row_hot = false;
+    ui.hot_row = None;
 }
 
 fn end_hover(hwnd: HWND) {
@@ -448,7 +448,7 @@ fn cursor_spot(hwnd: HWND) -> Option<HoverSpot> {
         (
             ui.close,
             ui.tip_shown.then_some(ui.tip),
-            ui.flyout_shown.then_some(ui.flyout),
+            ui.flyout_row.is_some().then_some(ui.flyout),
             ui.dpi,
         )
     })?;
@@ -473,15 +473,17 @@ fn cursor_spot(hwnd: HWND) -> Option<HoverSpot> {
 #[derive(Default)]
 struct HoverActions {
     show_tip: bool,
-    show_flyout: bool,
+    /// Open the flyout for this row, or switch an open one to it.
+    show_flyout: Option<DetailRow>,
     hide_flyout: bool,
     repaint_tip: bool,
 }
 
 /// Polls the cursor every `HOVER_POLL_MS`: ends the hover once the cursor has
 /// left the strip, close button, tooltip and flyout; opens the tooltip after
-/// `tooltip::DELAY` and the CPU flyout after `flyout::DELAY` on the CPU row;
-/// closes the flyout `flyout::GRACE` after the cursor left the row and flyout.
+/// `tooltip::DELAY` and the flyout after `flyout::DELAY` on a detail row (CPU,
+/// RAM), switching an open flyout to another row the same way; closes the
+/// flyout `flyout::GRACE` after the cursor left the detail rows and flyout.
 fn on_hover_timer(hwnd: HWND) {
     let spot = cursor_spot(hwnd).unwrap_or(HoverSpot::Strip);
     if spot == HoverSpot::Outside {
@@ -500,32 +502,42 @@ fn on_hover_timer(hwnd: HWND) {
             update_sampling(ui);
             a.show_tip = true;
         }
-        if spot == HoverSpot::CpuRow {
-            ui.cpu_row_since.get_or_insert(now);
-        } else {
-            ui.cpu_row_since = None;
+        match spot {
+            HoverSpot::Row(row) => {
+                if ui.row_since.is_none_or(|(r, _)| r != row) {
+                    ui.row_since = Some((row, now));
+                }
+            }
+            _ => ui.row_since = None,
         }
-        if matches!(spot, HoverSpot::CpuRow | HoverSpot::Flyout) {
+        if matches!(spot, HoverSpot::Row(_) | HoverSpot::Flyout) {
             ui.flyout_last_inside = Some(now);
         }
-        if !ui.flyout_shown {
-            if ui
-                .cpu_row_since
-                .is_some_and(|t| now.duration_since(t) >= flyout::DELAY)
-            {
-                ui.flyout_shown = true;
-                a.show_flyout = true;
-            }
-        } else if ui
-            .flyout_last_inside
-            .is_none_or(|t| now.duration_since(t) >= flyout::GRACE)
+        // Resting on a row opens its flyout, or switches an open one to it
+        // without hiding it first.
+        let due = ui
+            .row_since
+            .filter(|&(row, t)| {
+                ui.flyout_row != Some(row) && now.duration_since(t) >= flyout::DELAY
+            })
+            .map(|(row, _)| row);
+        if let Some(row) = due {
+            ui.flyout_row = Some(row);
+            a.show_flyout = Some(row);
+        } else if ui.flyout_row.is_some()
+            && ui
+                .flyout_last_inside
+                .is_none_or(|t| now.duration_since(t) >= flyout::GRACE)
         {
             reset_flyout(ui);
             a.hide_flyout = true;
         }
-        let hot = spot == HoverSpot::CpuRow || ui.flyout_shown;
-        if hot != ui.cpu_row_hot {
-            ui.cpu_row_hot = hot;
+        let hot = match spot {
+            HoverSpot::Row(row) => Some(row),
+            _ => ui.flyout_row,
+        };
+        if hot != ui.hot_row {
+            ui.hot_row = hot;
             a.repaint_tip = true;
         }
         (a, ui.tip, ui.flyout, ui.dpi)
@@ -538,8 +550,8 @@ fn on_hover_timer(hwnd: HWND) {
     if a.repaint_tip {
         invalidate(tip);
     }
-    if a.show_flyout {
-        flyout::show_beside(fly, tip, dpi);
+    if let Some(row) = a.show_flyout {
+        flyout::show_beside(fly, tip, row, dpi);
     }
     if a.hide_flyout {
         flyout::hide(fly);
@@ -674,11 +686,11 @@ fn on_theme_change(hwnd: HWND) {
 /// Keeps the close button, an open tooltip and an open flyout next to the
 /// strip after it moved or changed size.
 fn follow_strip(hwnd: HWND) {
-    let Some((hovered, tip_shown, flyout_shown, close, tip, fly, dpi)) = state::with(|ui| {
+    let Some((hovered, tip_shown, flyout_row, close, tip, fly, dpi)) = state::with(|ui| {
         (
             ui.hovered,
             ui.tip_shown,
-            ui.flyout_shown,
+            ui.flyout_row,
             ui.close,
             ui.tip,
             ui.flyout,
@@ -692,8 +704,8 @@ fn follow_strip(hwnd: HWND) {
     }
     if tip_shown {
         tooltip::show_near(tip, hwnd, dpi);
-        if flyout_shown {
-            flyout::show_beside(fly, tip, dpi);
+        if let Some(row) = flyout_row {
+            flyout::show_beside(fly, tip, row, dpi);
         }
     }
 }
