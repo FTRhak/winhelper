@@ -5,7 +5,7 @@
 //! (`window::on_netinfo`). Until data arrives every field is `None` and the
 //! UI renders its "unavailable" state.
 
-pub use crate::metrics::{Disk, Memory, Traffic};
+pub use crate::metrics::{AppCpu, Disk, Memory, ProcessList, Processes, Traffic};
 use crate::net::NetInfo;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,6 +59,8 @@ pub struct PanelView {
     /// Internet access as Windows reports it; `None` when unknown.
     pub online: Option<bool>,
     pub net: NetView,
+    /// Top apps by CPU for the CPU flyout; `Off` while the tooltip is closed.
+    pub processes: Processes,
 }
 
 /// Internet status shown by the globe and the tooltip header.
@@ -189,6 +191,33 @@ pub fn rate_text(bytes_per_sec: f64) -> String {
     format!("{number} {unit}")
 }
 
+/// Clamps an app's CPU share to 0–100; NaN → 0.
+pub fn clamp_share(value: f32) -> f32 {
+    if value.is_nan() {
+        0.0
+    } else {
+        value.clamp(0.0, 100.0)
+    }
+}
+
+/// Flyout form of an app's CPU share, one decimal: "9.8 %".
+pub fn process_percent(value: f32) -> String {
+    format!("{:.1} %", clamp_share(value))
+}
+
+/// Process count after an app name, "×14"; nothing for a single process.
+pub fn count_text(count: u32) -> Option<String> {
+    (count > 1).then(|| format!("×{count}"))
+}
+
+/// Flyout header detail: "by CPU · 214 running", or "by CPU" before data.
+pub fn running_text(running: Option<u32>) -> String {
+    match running {
+        Some(n) => format!("by CPU · {n} running"),
+        None => "by CPU".to_owned(),
+    }
+}
+
 /// Tooltip footer line.
 pub fn footer_text(net: &NetView) -> String {
     match (&net.updated, net.stale) {
@@ -205,6 +234,20 @@ mod tests {
     use super::*;
 
     const GIB: u64 = 1 << 30;
+
+    #[test]
+    fn process_texts() {
+        assert_eq!(process_percent(9.83), "9.8 %");
+        assert_eq!(process_percent(42.0), "42.0 %");
+        assert_eq!(process_percent(-1.0), "0.0 %");
+        assert_eq!(process_percent(f32::NAN), "0.0 %");
+        assert_eq!(process_percent(250.0), "100.0 %");
+        assert_eq!(count_text(1), None);
+        assert_eq!(count_text(0), None);
+        assert_eq!(count_text(14).as_deref(), Some("×14"));
+        assert_eq!(running_text(Some(214)), "by CPU · 214 running");
+        assert_eq!(running_text(None), "by CPU");
+    }
 
     #[test]
     fn percent_rounds_and_clamps() {

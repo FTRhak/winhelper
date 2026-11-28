@@ -4,7 +4,8 @@
 //! network throughput and internet connectivity, stores the latest
 //! `MetricsSnapshot` in shared state and posts `WM_APP_METRICS` to the panel.
 //! It samples every `FAST_INTERVAL` while the panel is active (focused or
-//! hovered) and every `SLOW_INTERVAL` otherwise.
+//! hovered) and every `SLOW_INTERVAL` otherwise. While the detail tooltip is
+//! open (`Sampler::set_detail`) it also ranks apps by CPU for the CPU flyout.
 
 mod connectivity;
 mod cpu;
@@ -12,6 +13,7 @@ mod disk;
 mod gpu;
 mod memory;
 mod pdh;
+mod process;
 mod thermal;
 mod traffic;
 
@@ -26,6 +28,7 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 use crate::win::Event;
 pub use disk::Disk;
 pub use memory::Memory;
+pub use process::{AppCpu, ProcessList, Processes};
 pub use traffic::Traffic;
 
 /// Posted to the panel when a new snapshot is ready; fetch it with `Sampler::take_latest`.
@@ -37,7 +40,7 @@ pub const FAST_INTERVAL: Duration = Duration::from_secs(1);
 pub const SLOW_INTERVAL: Duration = Duration::from_secs(10);
 
 /// One reading of every metric; `None` means unavailable.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct MetricsSnapshot {
     pub cpu: Option<f32>,
     pub ram: Option<Memory>,
@@ -51,11 +54,15 @@ pub struct MetricsSnapshot {
     pub traffic: Option<Traffic>,
     /// Internet access per Windows; `None` when unknown.
     pub online: Option<bool>,
+    /// Top apps by CPU; `Off` unless the detail tooltip is open.
+    pub processes: Processes,
 }
 
 struct Shared {
     latest: Mutex<Option<MetricsSnapshot>>,
     active: AtomicBool,
+    /// The detail tooltip is open: rank processes too.
+    detail: AtomicBool,
     stop: AtomicBool,
     /// Set on stop and on becoming active, to cut the current wait short.
     wake: Event,
@@ -74,6 +81,7 @@ impl Sampler {
         let shared = Arc::new(Shared {
             latest: Mutex::new(None),
             active: AtomicBool::new(false),
+            detail: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake: Event::new().ok()?,
         });
@@ -95,6 +103,15 @@ impl Sampler {
     pub fn set_active(&self, active: bool) {
         let was = self.shared.active.swap(active, Ordering::Relaxed);
         if active && !was {
+            self.shared.wake.set();
+        }
+    }
+
+    /// Starts or stops ranking processes (only while the detail tooltip is
+    /// open). Starting wakes the thread so it takes a baseline reading at once.
+    pub fn set_detail(&self, detail: bool) {
+        let was = self.shared.detail.swap(detail, Ordering::Relaxed);
+        if detail != was {
             self.shared.wake.set();
         }
     }
@@ -129,12 +146,23 @@ fn run(shared: &Shared, panel: isize) {
     let mut disk = disk::DiskSampler::open();
     let mut traffic = traffic::TrafficSampler::new();
     let connectivity = connectivity::Connectivity::new();
+    let mut processes = process::ProcSampler::open();
     let mut last = Instant::now();
     // The first sample comes after FAST_INTERVAL even when inactive, so the panel
     // does not show N/A for a whole slow period after startup.
     let mut first = true;
 
     while !shared.stop.load(Ordering::Relaxed) {
+        let detail = shared.detail.load(Ordering::Relaxed);
+        // The baseline is taken as soon as the tooltip opens, so the flyout has
+        // a delta by the next regular sample.
+        if let Some(p) = processes.as_mut() {
+            if detail {
+                p.baseline();
+            } else {
+                p.reset();
+            }
+        }
         let interval = if first || shared.active.load(Ordering::Relaxed) {
             FAST_INTERVAL
         } else {
@@ -158,6 +186,11 @@ fn run(shared: &Shared, panel: isize) {
             disk: disk.as_mut().and_then(disk::DiskSampler::sample),
             traffic: traffic.sample(),
             online: connectivity.online(),
+            processes: match (detail, processes.as_mut()) {
+                (false, _) => Processes::Off,
+                (true, Some(p)) => p.sample(),
+                (true, None) => Processes::Unavailable,
+            },
         };
         if let Ok(mut latest) = shared.latest.lock() {
             *latest = Some(snapshot);

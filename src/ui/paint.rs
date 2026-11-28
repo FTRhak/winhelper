@@ -12,21 +12,24 @@ use super::layout::*;
 use super::scale;
 use super::theme::{Heat, Load, Palette};
 use super::view::{
-    compact_percent, compact_temp, disk_rates_text, footer_text, memory_text, percent_text,
-    rate_parts, rate_text, round_celsius, round_percent, temp_text, PanelView, Status,
+    clamp_share, compact_percent, compact_temp, count_text, disk_rates_text, footer_text,
+    memory_text, percent_text, process_percent, rate_parts, rate_text, round_celsius,
+    round_percent, running_text, temp_text, AppCpu, PanelView, Processes, Status,
 };
 
 /// Segoe MDL2 Assets code points (also present in Segoe Fluent Icons).
 mod glyph {
     pub const CPU: &str = "\u{E950}"; // Processing
     pub const RAM: &str = "\u{E964}"; // Memory
-    pub const GPU: &str = "\u{E7F4}"; // TVMonitor
+    pub const GPU: &str = "\u{E9C8}"; // Display
     pub const DISK: &str = "\u{EDA2}"; // HardDrive
     pub const GLOBE: &str = "\u{E774}";
     pub const DOWN: &str = "\u{E74B}";
     pub const UP: &str = "\u{E74A}";
     /// ChromeClose: the glyph Windows uses on caption close buttons.
     pub const CLOSE: &str = "\u{E8BB}";
+    /// AppIconDefault: generic app icon in the CPU flyout.
+    pub const APP: &str = "\u{ECAA}";
 }
 
 /// Fonts for one DPI; recreated on WM_DPICHANGED.
@@ -312,6 +315,8 @@ pub struct TipPaint<'a> {
     pub palette: &'a Palette,
     pub fonts: &'a Fonts,
     pub view: &'a PanelView,
+    /// The CPU row is hovered or its flyout is open: draw the highlight.
+    pub cpu_row_hot: bool,
 }
 
 impl TipPaint<'_> {
@@ -324,6 +329,26 @@ impl TipPaint<'_> {
 
         let inner = TIP_WIDTH - 2 * TIP_PAD_X;
         let v = self.view;
+
+        if self.cpu_row_hot {
+            // Drawn behind the row; the row content keeps its place.
+            let outer = px.rect(
+                TIP_PAD_X - ROW_HOT_X,
+                TIP_METRIC0 - ROW_HOT_Y,
+                inner + 2 * ROW_HOT_X,
+                TIP_METRIC_H + 2 * ROW_HOT_Y,
+            );
+            let border = px.v(1).max(1);
+            let radius = px.v(ROW_HOT_RADIUS);
+            round_rect(dc, &outer, radius, p.row_hover_border);
+            let inside = RECT {
+                left: outer.left + border,
+                top: outer.top + border,
+                right: outer.right - border,
+                bottom: outer.bottom - border,
+            };
+            round_rect(dc, &inside, (radius - border).max(0), p.row_hover);
+        }
 
         let r = px.rect(TIP_PAD_X, TIP_SYS_HEADER, inner, TIP_HEADER_H);
         text(dc, &self.fonts.caption, p.secondary, &r, "SYSTEM", DT_LEFT);
@@ -599,6 +624,153 @@ impl TipPaint<'_> {
         let color = if dim { p.stale_value } else { p.value };
         let r = px.rect(TIP_PAD_X, top, TIP_WIDTH - 2 * TIP_PAD_X, TIP_ROW_H);
         text(dc, &self.fonts.value, color, &r, &s, DT_RIGHT);
+    }
+}
+
+/// The CPU flyout: top apps by CPU, opened from the tooltip's CPU row.
+pub struct FlyoutPaint<'a> {
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+    pub palette: &'a Palette,
+    pub fonts: &'a Fonts,
+    pub processes: &'a Processes,
+}
+
+impl FlyoutPaint<'_> {
+    pub fn draw(&self, dc: HDC) {
+        let p = self.palette;
+        let px = Px { dpi: self.dpi };
+        let client = client(self.width, self.height);
+        fill(dc, &client, p.tip_bg);
+        frame(dc, &client, p.tip_border);
+        let inner = FLY_WIDTH - 2 * FLY_PAD_X;
+
+        let list = match self.processes {
+            Processes::Ready(list) => Some(list),
+            _ => None,
+        };
+        let r = px.rect(FLY_PAD_X, FLY_PAD_Y, inner, FLY_HEADER_H);
+        text(
+            dc,
+            &self.fonts.caption,
+            p.secondary,
+            &r,
+            "TOP PROCESSES",
+            DT_LEFT,
+        );
+        let running = running_text(list.map(|l| l.running));
+        text(
+            dc,
+            &self.fonts.caption,
+            p.stale_value,
+            &r,
+            &running,
+            DT_RIGHT,
+        );
+
+        match list {
+            Some(list) => {
+                for (i, app) in list.top.iter().enumerate() {
+                    let top = FLY_LIST + i as i32 * FLY_ITEM_STEP;
+                    self.row(dc, &px, top, app);
+                }
+            }
+            None => {
+                let message = match self.processes {
+                    Processes::Unavailable => "Process list unavailable",
+                    _ => "Measuring…",
+                };
+                let r = px.rect(FLY_PAD_X, FLY_LIST, inner, FLY_LIST_H);
+                text(dc, &self.fonts.small, p.secondary, &r, message, DT_CENTER);
+            }
+        }
+
+        let mut sep = px.rect(FLY_PAD_X, FLY_SEP, inner, 1);
+        sep.bottom = sep.top + px.v(1).max(1);
+        fill(dc, &sep, p.track);
+
+        if let Some(list) = list {
+            let r = px.rect(FLY_PAD_X, FLY_OTHERS, inner, FLY_LINE_H);
+            text(
+                dc,
+                &self.fonts.small,
+                p.secondary,
+                &r,
+                "Other processes",
+                DT_LEFT,
+            );
+            let others = process_percent(list.others);
+            text(dc, &self.fonts.detail, p.secondary, &r, &others, DT_RIGHT);
+        }
+
+        let r = px.rect(FLY_PAD_X, FLY_FOOTER, inner, FLY_LINE_H);
+        text(
+            dc,
+            &self.fonts.small,
+            p.stale_value,
+            &r,
+            "Grouped by app · updates every 1 s",
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+    }
+
+    /// Icon, name, "×N", value, and a thin bar of the app's share of all CPU.
+    fn row(&self, dc: HDC, px: &Px, top: i32, app: &AppCpu) {
+        let p = self.palette;
+        let f = self.fonts;
+        let inner = FLY_WIDTH - 2 * FLY_PAD_X;
+        let load = Load::of(round_percent(app.cpu));
+
+        let r = px.rect(FLY_PAD_X, top, TIP_ICON, FLY_ROW_H);
+        text(dc, &f.tip_icon, p.label, &r, glyph::APP, DT_CENTER);
+
+        let row = px.rect(FLY_PAD_X, top, inner, FLY_ROW_H);
+        let value = process_percent(app.cpu);
+        text(dc, &f.value, load.text_color(p), &row, &value, DT_RIGHT);
+
+        // Name and count share what the widest value leaves free.
+        let left = row.left + px.v(FLY_NAME_X);
+        let right = row.right - text_width(dc, &f.value, "100.0 %") - px.v(FLY_VALUE_GAP);
+        let count = count_text(app.count);
+        let count_w = count
+            .as_deref()
+            .map_or(0, |c| text_width(dc, &f.unit, c) + px.v(FLY_COUNT_GAP));
+        let name_w = text_width(dc, &f.text, &app.name).min(right - left - count_w);
+        let r = RECT {
+            left,
+            right: left + name_w.max(0),
+            ..row
+        };
+        text(
+            dc,
+            &f.text,
+            p.value,
+            &r,
+            &app.name,
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+        if let Some(count) = count {
+            let r = RECT {
+                left: r.right + px.v(FLY_COUNT_GAP),
+                right,
+                ..row
+            };
+            text(dc, &f.unit, p.stale_value, &r, &count, DT_LEFT);
+        }
+
+        let track = px.rect(FLY_PAD_X, top + FLY_ROW_H + FLY_BAR_GAP, inner, FLY_BAR_H);
+        let radius = (track.bottom - track.top) / 2;
+        round_rect(dc, &track, radius, p.track);
+        let width = track.right - track.left;
+        let filled = (width as f32 * clamp_share(app.cpu) / 100.0).round() as i32;
+        if filled > 0 {
+            let bar = RECT {
+                right: track.left + filled.min(width),
+                ..track
+            };
+            round_rect(dc, &bar, radius, load.bar_color(p));
+        }
     }
 }
 

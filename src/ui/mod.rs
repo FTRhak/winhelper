@@ -1,9 +1,10 @@
-//! User interface: strip window, detail tooltip, close button, painting, tray and menus.
-//! Visual spec: design/WinHelper.bl.
+//! User interface: strip window, detail tooltip, CPU flyout, close button,
+//! painting, tray and menus. Visual spec: design/WinHelper.bl.
 
 mod close_button;
 #[cfg(debug_assertions)]
 mod demo;
+mod flyout;
 mod gdi;
 mod layout;
 mod menu;

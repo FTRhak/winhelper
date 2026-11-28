@@ -6,7 +6,7 @@
 //! release builds.
 
 use super::theme::Theme;
-use super::view::{Disk, Memory, NetView, PanelView, Traffic};
+use super::view::{AppCpu, Disk, Memory, NetView, PanelView, ProcessList, Processes, Traffic};
 
 const GIB: u64 = 1 << 30;
 const KIB: f64 = 1024.0;
@@ -18,6 +18,22 @@ pub fn theme_override() -> Option<Theme> {
         "light" => Some(Theme::Light),
         _ => None,
     }
+}
+
+/// Top apps for the CPU flyout: `(name, processes, % CPU)`.
+fn processes(apps: &[(&str, u32, f32)], others: f32, running: u32) -> Processes {
+    Processes::Ready(ProcessList {
+        top: apps
+            .iter()
+            .map(|&(name, count, cpu)| AppCpu {
+                name: name.into(),
+                count,
+                cpu,
+            })
+            .collect(),
+        others,
+        running,
+    })
 }
 
 pub fn view() -> Option<PanelView> {
@@ -52,6 +68,17 @@ pub fn view() -> Option<PanelView> {
             }),
             online: Some(true),
             net,
+            processes: processes(
+                &[
+                    ("Shader Compiler", 12, 63.4),
+                    ("Microsoft Edge", 14, 11.2),
+                    ("Visual Studio Code", 9, 6.5),
+                    ("Antimalware Service Executable", 1, 4.1),
+                    ("Desktop Window Manager", 1, 2.0),
+                ],
+                3.8,
+                231,
+            ),
         },
         "offline" => PanelView {
             cpu: Some(7.0),
@@ -71,6 +98,11 @@ pub fn view() -> Option<PanelView> {
                 stale: true,
                 ..net
             },
+            processes: processes(
+                &[("System", 1, 1.6), ("Desktop Window Manager", 1, 0.9)],
+                4.5,
+                188,
+            ),
         },
         _ => PanelView {
             cpu: Some(42.0),
@@ -89,6 +121,17 @@ pub fn view() -> Option<PanelView> {
             }),
             online: Some(true),
             net,
+            processes: processes(
+                &[
+                    ("Microsoft Edge", 14, 9.8),
+                    ("Visual Studio Code", 9, 7.1),
+                    ("System", 1, 4.2),
+                    ("Antimalware Service", 1, 3.6),
+                    ("Desktop Window Manager", 1, 2.4),
+                ],
+                14.9,
+                214,
+            ),
         },
     })
 }

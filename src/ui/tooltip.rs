@@ -1,6 +1,8 @@
 //! Detail tooltip: a popup owned by the strip, shown below it (above near the
 //! bottom of the work area) after the cursor rests on the strip for `DELAY`.
-//! It is click-through and never activates, so the strip keeps the hover.
+//! It never activates. It takes the mouse and stays open while the cursor is on
+//! it, so the cursor can reach the CPU row that opens the CPU flyout; a
+//! right-click opens the panel's context menu.
 
 use std::time::Duration;
 
@@ -10,11 +12,11 @@ use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowRect, RegisterClassExW, SetLayeredWindowAttributes,
-    SetWindowPos, ShowWindow, CS_DROPSHADOW, HTTRANSPARENT, LWA_ALPHA, MA_NOACTIVATE,
-    SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_ERASEBKGND, WM_MOUSEACTIVATE,
-    WM_NCHITTEST, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetWindowRect, LoadCursorW, RegisterClassExW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_DROPSHADOW, IDC_ARROW, LWA_ALPHA,
+    MA_NOACTIVATE, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_CONTEXTMENU,
+    WM_ERASEBKGND, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 
 use super::gdi::{BackBuffer, PaintGuard};
@@ -35,15 +37,15 @@ pub fn create(instance: HINSTANCE, owner: HWND) -> Result<HWND> {
             style: CS_DROPSHADOW,
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
             lpszClassName: CLASS_NAME,
             ..Default::default()
         };
         if RegisterClassExW(&class) == 0 {
             return Err(windows::core::Error::from_win32());
         }
-        // Layered + transparent: mouse input passes through to whatever is below.
         let hwnd = CreateWindowExW(
-            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
             CLASS_NAME,
             w!("WinHelper details"),
             WS_POPUP,
@@ -112,6 +114,7 @@ fn on_paint(hwnd: HWND) {
             palette: ui.theme.palette(),
             fonts: &ui.fonts,
             view: &ui.view,
+            cpu_row_hot: ui.cpu_row_hot,
         }
         .draw(buffer.dc);
         buffer.blit(guard.hdc);
@@ -122,8 +125,12 @@ extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM
     // SAFETY: called by the system on the UI thread with valid parameters for `msg`.
     unsafe {
         match msg {
-            WM_NCHITTEST => LRESULT(HTTRANSPARENT as isize),
             WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
+            // DefWindowProc turns a right-click into WM_CONTEXTMENU (screen coordinates).
+            WM_CONTEXTMENU => {
+                window::post_context_menu(lparam);
+                LRESULT(0)
+            }
             WM_ERASEBKGND => LRESULT(1),
             WM_PAINT => {
                 on_paint(hwnd);

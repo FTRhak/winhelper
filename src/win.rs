@@ -14,6 +14,17 @@ use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
 /// Owned kernel handle, closed on drop.
 pub struct OwnedHandle(HANDLE);
 
+impl OwnedHandle {
+    /// Takes ownership of `handle`; it is closed on drop.
+    pub fn new(handle: HANDLE) -> Self {
+        Self(handle)
+    }
+
+    pub fn get(&self) -> HANDLE {
+        self.0
+    }
+}
+
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
         if !self.0.is_invalid() {

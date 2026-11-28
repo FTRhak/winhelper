@@ -3,6 +3,8 @@
 
 use windows::Win32::Foundation::{POINT, RECT};
 
+use super::scale;
+
 // ---- Strip -----------------------------------------------------------------
 
 pub const STRIP_HEIGHT: i32 = 30;
@@ -102,6 +104,46 @@ pub const TIP_SEP2: i32 = TIP_NET_ROW0
 pub const TIP_FOOTER: i32 = TIP_SEP2 + 1 + TIP_SECTION_GAP;
 pub const TIP_HEIGHT: i32 = TIP_FOOTER + TIP_FOOTER_H + TIP_PAD_Y;
 
+/// Hover highlight of the CPU row: how far it reaches past the row's content.
+pub const ROW_HOT_X: i32 = 6;
+pub const ROW_HOT_Y: i32 = 5;
+pub const ROW_HOT_RADIUS: i32 = 4;
+
+// ---- CPU flyout --------------------------------------------------------------
+
+pub const FLY_WIDTH: i32 = 248;
+pub const FLY_PAD_X: i32 = 14;
+pub const FLY_PAD_Y: i32 = 12;
+/// Gap between the tooltip and the flyout.
+pub const FLY_GAP: i32 = 6;
+/// The flyout's top sits this far above the CPU row's top.
+pub const FLY_ALIGN: i32 = 9;
+pub const FLY_HEADER_H: i32 = 13;
+pub const FLY_SECTION_GAP: i32 = 10;
+/// Apps listed; the height stays fixed with fewer.
+pub const FLY_ROWS: i32 = 5;
+pub const FLY_ROW_H: i32 = 16;
+pub const FLY_BAR_GAP: i32 = 4;
+pub const FLY_BAR_H: i32 = 2;
+pub const FLY_ROW_GAP: i32 = 9;
+/// Name offset from the icon's left edge (icon 13 + gap 6).
+pub const FLY_NAME_X: i32 = 19;
+/// Gap between the name and its "×N" count, and before the value.
+pub const FLY_COUNT_GAP: i32 = 6;
+pub const FLY_VALUE_GAP: i32 = 8;
+/// "Other processes" and footer lines.
+pub const FLY_LINE_H: i32 = 15;
+
+pub const FLY_ITEM_H: i32 = FLY_ROW_H + FLY_BAR_GAP + FLY_BAR_H;
+pub const FLY_ITEM_STEP: i32 = FLY_ITEM_H + FLY_ROW_GAP;
+/// Tops relative to the flyout's top edge.
+pub const FLY_LIST: i32 = FLY_PAD_Y + FLY_HEADER_H + FLY_SECTION_GAP;
+pub const FLY_LIST_H: i32 = FLY_ROWS * FLY_ITEM_H + (FLY_ROWS - 1) * FLY_ROW_GAP;
+pub const FLY_SEP: i32 = FLY_LIST + FLY_LIST_H + FLY_SECTION_GAP;
+pub const FLY_OTHERS: i32 = FLY_SEP + 1 + FLY_SECTION_GAP;
+pub const FLY_FOOTER: i32 = FLY_OTHERS + FLY_LINE_H + FLY_SECTION_GAP;
+pub const FLY_HEIGHT: i32 = FLY_FOOTER + FLY_LINE_H + FLY_PAD_Y;
+
 // ---- Math ------------------------------------------------------------------
 
 /// Filled part of a bar `track` pixels wide at `percent` (0–100).
@@ -136,20 +178,117 @@ pub fn tip_origin(panel: &RECT, work: &RECT, width: i32, height: i32, gap: i32) 
     POINT { x, y }
 }
 
+/// Top-left of the CPU flyout: `gap` px right of the tooltip, its top
+/// `top_offset` px below the tooltip's top; flipped to the left of the tooltip
+/// when the right side would leave the work area, and kept inside it.
+pub fn flyout_origin(
+    tip: &RECT,
+    work: &RECT,
+    width: i32,
+    height: i32,
+    gap: i32,
+    top_offset: i32,
+) -> POINT {
+    let right = tip.right + gap;
+    let left = tip.left - gap - width;
+    let x = if right + width <= work.right {
+        right
+    } else if left >= work.left {
+        left
+    } else {
+        (work.right - width).max(work.left)
+    };
+    let y = (tip.top + top_offset)
+        .min(work.bottom - height)
+        .max(work.top);
+    POINT { x, y }
+}
+
+/// Screen rect of the tooltip's CPU row, including its hover highlight margin.
+pub fn cpu_row_rect(tip: &RECT, dpi: u32) -> RECT {
+    let v = |px| scale(px, dpi);
+    RECT {
+        left: tip.left + v(TIP_PAD_X - ROW_HOT_X),
+        top: tip.top + v(TIP_METRIC0 - ROW_HOT_Y),
+        right: tip.left + v(TIP_WIDTH - TIP_PAD_X + ROW_HOT_X),
+        bottom: tip.top + v(TIP_METRIC0 + TIP_METRIC_H + ROW_HOT_Y),
+    }
+}
+
 fn contains(r: &RECT, pt: POINT) -> bool {
     pt.x >= r.left && pt.x < r.right && pt.y >= r.top && pt.y < r.bottom
+}
+
+/// The gap between two side-by-side rects, over their vertical overlap.
+fn h_bridge(a: &RECT, b: &RECT) -> RECT {
+    RECT {
+        left: a.right.min(b.right),
+        right: a.left.max(b.left),
+        top: a.top.max(b.top),
+        bottom: a.bottom.min(b.bottom),
+    }
+}
+
+/// The gap between two stacked rects, over their horizontal overlap.
+fn v_bridge(a: &RECT, b: &RECT) -> RECT {
+    RECT {
+        left: a.left.max(b.left),
+        right: a.right.min(b.right),
+        top: a.bottom.min(b.bottom),
+        bottom: a.top.max(b.top),
+    }
 }
 
 /// Whether the cursor still counts as "over the strip" for keeping the close
 /// button visible: on the strip, on the button, or crossing the gap between them.
 pub fn in_hover_zone(pt: POINT, panel: &RECT, button: &RECT) -> bool {
     let bridge = RECT {
-        left: panel.right.min(button.right),
-        right: panel.left.max(button.left),
         top: button.top,
         bottom: button.bottom,
+        ..h_bridge(panel, button)
     };
     contains(panel, pt) || contains(button, pt) || contains(&bridge, pt)
+}
+
+/// Screen rects of everything the cursor can rest on; `None` for a hidden popup.
+pub struct HoverRects {
+    pub strip: RECT,
+    pub close: RECT,
+    pub tip: Option<RECT>,
+    pub flyout: Option<RECT>,
+}
+
+/// Where the cursor is, for the hover logic. The gap between the strip and the
+/// tooltip counts as the tooltip, the gap between tooltip and flyout as the flyout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HoverSpot {
+    Outside,
+    Strip,
+    Tip,
+    /// The tooltip's CPU row (opens the flyout).
+    CpuRow,
+    Flyout,
+}
+
+pub fn hover_spot(pt: POINT, r: &HoverRects, dpi: u32) -> HoverSpot {
+    if let (Some(tip), Some(flyout)) = (&r.tip, &r.flyout) {
+        if contains(flyout, pt) || contains(&h_bridge(tip, flyout), pt) {
+            return HoverSpot::Flyout;
+        }
+    }
+    if let Some(tip) = &r.tip {
+        if contains(&cpu_row_rect(tip, dpi), pt) {
+            return HoverSpot::CpuRow;
+        }
+        if contains(tip, pt) || contains(&v_bridge(&r.strip, tip), pt) {
+            return HoverSpot::Tip;
+        }
+    }
+    if in_hover_zone(pt, &r.strip, &r.close) {
+        HoverSpot::Strip
+    } else {
+        HoverSpot::Outside
+    }
 }
 
 #[cfg(test)]
@@ -219,6 +358,112 @@ mod tests {
         assert_eq!(tip_origin(&off_right, &work, 264, 325, 6).x, 1656);
         let off_left = rect(-50, 16, 344, 46);
         assert_eq!(tip_origin(&off_left, &work, 264, 325, 6).x, 0);
+    }
+
+    #[test]
+    fn flyout_matches_design() {
+        assert_eq!(FLY_LIST, 35);
+        assert_eq!(FLY_LIST_H, 146);
+        assert_eq!(FLY_SEP, 191);
+        assert_eq!(FLY_OTHERS, 202);
+        assert_eq!(FLY_FOOTER, 227);
+        assert_eq!(FLY_HEIGHT, 254);
+        // Flyout top 24 px below the tooltip top, as on the board.
+        assert_eq!(TIP_METRIC0 - FLY_ALIGN, 24);
+    }
+
+    #[test]
+    fn flyout_goes_right_then_flips_left_then_clamps() {
+        let work = rect(0, 0, 1920, 1040);
+        let tip = rect(100, 52, 364, 408);
+        let pt = flyout_origin(&tip, &work, 248, 254, 6, 24);
+        assert_eq!((pt.x, pt.y), (370, 76));
+
+        let tip = rect(1640, 52, 1904, 408);
+        assert_eq!(flyout_origin(&tip, &work, 248, 254, 6, 24).x, 1386);
+
+        // No room on either side: pinned to the right edge of the work area.
+        let narrow = rect(0, 0, 500, 1040);
+        let tip = rect(118, 52, 382, 408);
+        assert_eq!(flyout_origin(&tip, &narrow, 248, 254, 6, 24).x, 252);
+    }
+
+    #[test]
+    fn flyout_stays_inside_work_area_vertically() {
+        let work = rect(0, 0, 1920, 1040);
+        let tip = rect(100, 900, 364, 1256);
+        assert_eq!(flyout_origin(&tip, &work, 248, 254, 6, 24).y, 786);
+        let tip = rect(100, -60, 364, 296);
+        assert_eq!(flyout_origin(&tip, &work, 248, 254, 6, 24).y, 0);
+    }
+
+    #[test]
+    fn cpu_row_rect_covers_the_row_and_its_highlight() {
+        let tip = rect(100, 52, 364, 408);
+        assert_eq!(cpu_row_rect(&tip, 96), rect(108, 80, 356, 113));
+        let at_150 = cpu_row_rect(&rect(0, 0, 396, 534), 144);
+        assert_eq!(at_150, rect(12, 42, 384, 92));
+    }
+
+    fn spots() -> HoverRects {
+        HoverRects {
+            strip: rect(100, 16, 552, 46),
+            close: rect(558, 20, 580, 42),
+            tip: Some(rect(100, 52, 364, 408)),
+            flyout: Some(rect(370, 76, 618, 330)),
+        }
+    }
+
+    #[test]
+    fn hover_spot_finds_each_zone() {
+        let r = spots();
+        let at = |x, y| hover_spot(POINT { x, y }, &r, 96);
+        assert_eq!(at(200, 30), HoverSpot::Strip);
+        assert_eq!(at(565, 30), HoverSpot::Strip); // close button
+        assert_eq!(at(200, 49), HoverSpot::Tip); // strip ↔ tooltip gap
+        assert_eq!(at(200, 200), HoverSpot::Tip);
+        assert_eq!(at(200, 90), HoverSpot::CpuRow);
+        assert_eq!(at(367, 90), HoverSpot::Flyout); // tooltip ↔ flyout gap
+        assert_eq!(at(500, 300), HoverSpot::Flyout);
+        assert_eq!(at(367, 60), HoverSpot::Outside); // gap above the flyout
+        assert_eq!(at(500, 350), HoverSpot::Outside);
+        assert_eq!(at(700, 30), HoverSpot::Outside);
+    }
+
+    #[test]
+    fn hover_spot_bridges_a_tooltip_above_the_strip() {
+        let r = HoverRects {
+            strip: rect(100, 990, 552, 1020),
+            close: rect(558, 994, 580, 1016),
+            tip: Some(rect(100, 628, 364, 984)),
+            flyout: None,
+        };
+        assert_eq!(hover_spot(POINT { x: 200, y: 987 }, &r, 96), HoverSpot::Tip);
+        assert_eq!(
+            hover_spot(POINT { x: 450, y: 987 }, &r, 96),
+            HoverSpot::Outside
+        );
+    }
+
+    #[test]
+    fn hidden_popups_do_not_count() {
+        let r = HoverRects {
+            tip: None,
+            flyout: None,
+            ..spots()
+        };
+        assert_eq!(
+            hover_spot(POINT { x: 200, y: 90 }, &r, 96),
+            HoverSpot::Outside
+        );
+        let r = HoverRects {
+            flyout: None,
+            ..spots()
+        };
+        assert_eq!(
+            hover_spot(POINT { x: 500, y: 300 }, &r, 96),
+            HoverSpot::Outside
+        );
     }
 
     #[test]
