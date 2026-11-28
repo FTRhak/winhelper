@@ -32,21 +32,40 @@ fn top_list(apps: &[(&str, u32, f64)], others: f64, unit: f64) -> TopList {
                 name: name.into(),
                 count,
                 value: value * unit,
+                split: None,
             })
             .collect(),
         others: others * unit,
     }
 }
 
-/// Flyout data: top apps by CPU (%) and by memory (MiB).
+/// An I/O flyout list from `(name, processes, read, write)` in MiB/s.
+fn io_list(apps: &[(&str, u32, f64, f64)], others: f64) -> TopList {
+    TopList {
+        top: apps
+            .iter()
+            .map(|&(name, count, read, write)| AppUsage {
+                name: name.into(),
+                count,
+                value: (read + write) * MIB,
+                split: Some((read * MIB, write * MIB)),
+            })
+            .collect(),
+        others: others * MIB,
+    }
+}
+
+/// Flyout data: top apps by CPU (%), by memory (MiB) and by I/O.
 fn processes(
     cpu: (&[(&str, u32, f64)], f64),
     memory: (&[(&str, u32, f64)], f64),
+    io: TopList,
     running: u32,
 ) -> Processes {
     Processes::Ready(ProcessList {
         cpu: Some(top_list(cpu.0, cpu.1, 1.0)),
         memory: top_list(memory.0, memory.1, MIB),
+        io: Some(io),
         running,
     })
 }
@@ -104,6 +123,16 @@ pub fn view() -> Option<PanelView> {
                     ],
                     2_150.0,
                 ),
+                io_list(
+                    &[
+                        ("Shader Compiler", 12, 78.0, 36.5),
+                        ("Microsoft Edge", 14, 4.2, 1.1),
+                        ("Antimalware Service Executable", 1, 2.6, 0.0),
+                        ("Visual Studio Code", 9, 0.4, 1.9),
+                        ("System", 1, 0.1, 0.4),
+                    ],
+                    0.3,
+                ),
                 231,
             ),
         },
@@ -137,6 +166,8 @@ pub fn view() -> Option<PanelView> {
                     ],
                     3_890.0,
                 ),
+                // Idle: no app did any I/O ("No disk activity").
+                io_list(&[], 0.0),
                 188,
             ),
         },
@@ -177,6 +208,16 @@ pub fn view() -> Option<PanelView> {
                         ("Windows Explorer", 1, 178.0),
                     ],
                     4_710.0, // 4.60 GB
+                ),
+                io_list(
+                    &[
+                        ("Microsoft Edge", 14, 1.6, 0.1),
+                        ("Visual Studio Code", 9, 0.9, 0.3),
+                        ("Antimalware Service", 1, 0.8, 0.0),
+                        ("Search Indexer", 1, 0.3, 0.1),
+                        ("System", 1, 0.1, 0.1),
+                    ],
+                    0.1,
                 ),
                 214,
             ),

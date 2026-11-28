@@ -376,3 +376,4 @@ Each phase builds and passes fmt / clippy `-D warnings` / test on its own.
 4. **Generic flyout:** with `DetailRow` and `FlyoutKind` in place, GPU (per-process
    GPU engine use) and Disk (per-process I/O bytes, which the same struct also has)
    flyouts become mostly data work. Keep them out of scope until asked.
+   **Answered:** Disk built as [disk-details.md](disk-details.md); GPU still open.

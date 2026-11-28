@@ -1,8 +1,10 @@
 //! Details flyout: a popup owned by the strip, shown beside the detail tooltip
 //! after the cursor rests on one of the tooltip's detail rows for `DELAY`. It
-//! lists the top apps by CPU (CPU row, docs/plans/cpu-details.md) or by memory
-//! (RAM row, docs/plans/ram-details.md), lined up with that row. Like the
-//! tooltip it never activates; it takes the mouse so the cursor can rest on it.
+//! lists the top apps by CPU (CPU row, docs/plans/cpu-details.md), by memory
+//! (RAM row, docs/plans/ram-details.md) or by I/O (Disk row,
+//! docs/plans/disk-details.md), lined up with that row; the Disk kind is wider.
+//! Like the tooltip it never activates; it takes the mouse so the cursor can
+//! rest on it.
 
 use std::time::Duration;
 
@@ -20,7 +22,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 use super::gdi::{BackBuffer, PaintGuard};
-use super::layout::{flyout_origin, flyout_top_offset, DetailRow, FLY_GAP, FLY_HEIGHT, FLY_WIDTH};
+use super::layout::{
+    flyout_origin, flyout_top_offset, flyout_width, DetailRow, FLY_GAP, FLY_HEIGHT,
+};
 use super::paint::FlyoutPaint;
 use super::{scale, state, window};
 
@@ -67,14 +71,14 @@ pub fn create(instance: HINSTANCE, owner: HWND) -> Result<HWND> {
     }
 }
 
-fn size(dpi: u32) -> (i32, i32) {
-    (scale(FLY_WIDTH, dpi), scale(FLY_HEIGHT, dpi))
+fn size(row: DetailRow, dpi: u32) -> (i32, i32) {
+    (scale(flyout_width(row), dpi), scale(FLY_HEIGHT, dpi))
 }
 
-/// Places the flyout beside the tooltip, lined up with `row`, and shows it
-/// (or just moves and repaints it).
+/// Places the flyout beside the tooltip, lined up with `row` and sized for its
+/// content, and shows it (or just moves, resizes and repaints it).
 pub fn show_beside(flyout: HWND, tip: HWND, row: DetailRow, dpi: u32) {
-    let (w, h) = size(dpi);
+    let (w, h) = size(row, dpi);
     // SAFETY: both windows belong to this thread.
     unsafe {
         let mut tip_rect = RECT::default();
@@ -125,7 +129,7 @@ fn on_paint(hwnd: HWND) {
         let Some(row) = ui.flyout_row else {
             return;
         };
-        let (width, height) = size(ui.dpi);
+        let (width, height) = size(row, ui.dpi);
         let Some(buffer) = BackBuffer::new(guard.hdc, width, height) else {
             return;
         };

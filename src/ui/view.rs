@@ -132,24 +132,47 @@ pub fn temp_text(celsius: f32) -> String {
 /// "R 4.1 · W 0.3 MB/s": both rates in the unit of the larger one, so they
 /// compare at a glance.
 pub fn disk_rates_text(read: f64, write: f64) -> String {
-    let clean = |v: f64| if v.is_finite() { v.max(0.0) } else { 0.0 };
-    let (read, write) = (clean(read), clean(write));
+    let (read, write) = (clean_rate(read), clean_rate(write));
     let (_, unit) = rate_parts(read.max(write));
+    format!(
+        "R {} · W {} {unit}",
+        rate_in(read, unit),
+        rate_in(write, unit)
+    )
+}
+
+/// Flyout read / write split of an app's I/O, "R 1.6 · W 0.1": both numbers in
+/// the unit of their sum (the value printed beside it), without the unit.
+pub fn io_split_text(read: f64, write: f64) -> String {
+    let (read, write) = (clean_rate(read), clean_rate(write));
+    let (_, unit) = rate_parts(read + write);
+    format!("R {} · W {}", rate_in(read, unit), rate_in(write, unit))
+}
+
+/// A rate as a non-negative finite number.
+fn clean_rate(v: f64) -> f64 {
+    if v.is_finite() {
+        v.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+/// A rate written in `unit` (one of `rate_parts`' units): one decimal below
+/// 10 except in B/s, as `rate_parts` does.
+fn rate_in(bytes_per_sec: f64, unit: &str) -> String {
     let div = match unit {
         "B/s" => 1.0,
         "KB/s" => 1024.0,
         "MB/s" => 1024.0 * 1024.0,
         _ => 1024.0 * 1024.0 * 1024.0,
     };
-    let num = |v: f64| {
-        let v = v / div;
-        if div > 1.0 && v < 9.95 {
-            format!("{v:.1}")
-        } else {
-            format!("{v:.0}")
-        }
-    };
-    format!("R {} · W {} {unit}", num(read), num(write))
+    let v = bytes_per_sec / div;
+    if div > 1.0 && v < 9.95 {
+        format!("{v:.1}")
+    } else {
+        format!("{v:.0}")
+    }
 }
 
 /// "10.1 / 16.0 GB" using binary gigabytes, like Task Manager.
@@ -243,6 +266,14 @@ pub fn memory_share(bytes: f64, total: u64) -> f32 {
         return 0.0;
     }
     (bytes / total as f64 * 100.0).clamp(0.0, 100.0) as f32
+}
+
+/// Share of all I/O (`total`, bytes/s) that `value` takes, 0–100; 0 for no I/O.
+pub fn io_share(value: f64, total: f64) -> f32 {
+    if !value.is_finite() || !total.is_finite() || total <= 0.0 {
+        return 0.0;
+    }
+    (value / total * 100.0).clamp(0.0, 100.0) as f32
 }
 
 /// Tooltip footer line.
@@ -364,6 +395,30 @@ mod tests {
         assert_eq!(disk_rates_text(512.0, 0.0), "R 512 · W 0 B/s");
         assert_eq!(disk_rates_text(0.0, 0.0), "R 0 · W 0 B/s");
         assert_eq!(disk_rates_text(f64::NAN, -1.0), "R 0 · W 0 B/s");
+    }
+
+    #[test]
+    fn io_split_uses_the_unit_of_the_total() {
+        const KIB: f64 = 1024.0;
+        const MIB: f64 = 1024.0 * KIB;
+        // 1.7 MB/s total: both parts in MB/s.
+        assert_eq!(io_split_text(1.6 * MIB, 0.1 * MIB), "R 1.6 · W 0.1");
+        // 596 KB/s total.
+        assert_eq!(io_split_text(512.0 * KIB, 84.0 * KIB), "R 512 · W 84");
+        // 600 + 600 KB/s = 1.2 MB/s: the parts follow the total's unit.
+        assert_eq!(io_split_text(600.0 * KIB, 600.0 * KIB), "R 0.6 · W 0.6");
+        assert_eq!(io_split_text(0.0, 0.0), "R 0 · W 0");
+        assert_eq!(io_split_text(f64::NAN, -5.0), "R 0 · W 0");
+        // The widest form fits the "R 999 · W 999" slot.
+        assert_eq!(io_split_text(500.0 * MIB, 499.0 * MIB), "R 500 · W 499");
+    }
+
+    #[test]
+    fn io_shares_of_the_total() {
+        assert_eq!(io_share(50.0, 200.0), 25.0);
+        assert_eq!(io_share(50.0, 0.0), 0.0);
+        assert_eq!(io_share(f64::NAN, 10.0), 0.0);
+        assert_eq!(io_share(300.0, 200.0), 100.0);
     }
 
     #[test]

@@ -12,10 +12,10 @@ use super::layout::*;
 use super::scale;
 use super::theme::{Heat, Load, Palette};
 use super::view::{
-    clamp_share, compact_percent, compact_temp, count_text, disk_rates_text, footer_text,
-    memory_share, memory_size_text, memory_text, percent_text, process_percent, rate_parts,
-    rate_text, round_celsius, round_percent, running_text, temp_text, AppUsage, PanelView,
-    Processes, Status, TopList,
+    clamp_share, compact_percent, compact_temp, count_text, disk_rates_text, footer_text, io_share,
+    io_split_text, memory_share, memory_size_text, memory_text, percent_text, process_percent,
+    rate_parts, rate_text, round_celsius, round_percent, running_text, temp_text, AppUsage,
+    PanelView, Processes, Status, TopList,
 };
 
 /// Segoe MDL2 Assets code points (also present in Segoe Fluent Icons).
@@ -628,34 +628,56 @@ impl TipPaint<'_> {
     }
 }
 
-/// What differs between the CPU and the RAM flyout.
+/// What differs between the CPU, RAM and Disk flyouts.
 struct FlyoutKind {
+    /// Width in 96-DPI px.
+    width: i32,
     /// Header detail: "by CPU · 214 running".
     by: &'static str,
     footer: &'static str,
     /// The widest value text; the name is cut before it.
     widest_value: &'static str,
+    /// The widest read / write split drawn before the value, if any.
+    widest_split: Option<&'static str>,
+    /// Whether values and bars take load colors (a share of the whole
+    /// machine); I/O shares are relative, so they stay normal.
+    colored: bool,
 }
 
 impl FlyoutKind {
     fn of(row: DetailRow) -> Self {
+        let width = flyout_width(row);
         match row {
             DetailRow::Cpu => FlyoutKind {
+                width,
                 by: "CPU",
                 footer: "Grouped by app · updates every 1 s",
                 widest_value: "100.0 %",
+                widest_split: None,
+                colored: true,
             },
             DetailRow::Ram => FlyoutKind {
+                width,
                 by: "memory",
                 footer: "Private working set · updates every 1 s",
                 widest_value: "00.00 GB",
+                widest_split: None,
+                colored: true,
+            },
+            DetailRow::Disk => FlyoutKind {
+                width,
+                by: "disk I/O",
+                footer: "Read + write per process · updates every 1 s",
+                widest_value: "999 KB/s",
+                widest_split: Some("R 999 · W 999"),
+                colored: false,
             },
         }
     }
 }
 
-/// The details flyout: top apps by CPU or by memory, opened from the
-/// tooltip's CPU or RAM row.
+/// The details flyout: top apps by CPU, by memory or by I/O, opened from the
+/// tooltip's CPU, RAM or Disk row.
 pub struct FlyoutPaint<'a> {
     pub width: i32,
     pub height: i32,
@@ -671,13 +693,15 @@ pub struct FlyoutPaint<'a> {
 
 impl FlyoutPaint<'_> {
     /// Value text and bar share (0–100) of an app or of the others.
-    fn value(&self, value: f64) -> (String, f32) {
+    /// `io_total` is all I/O in the window (top + others), for Disk shares.
+    fn value(&self, value: f64, io_total: f64) -> (String, f32) {
         match self.row {
             DetailRow::Cpu => (process_percent(value as f32), clamp_share(value as f32)),
             DetailRow::Ram => (
                 memory_size_text(value.max(0.0) as u64),
                 self.ram_total.map_or(0.0, |t| memory_share(value, t)),
             ),
+            DetailRow::Disk => (rate_text(value), io_share(value, io_total)),
         }
     }
 
@@ -687,17 +711,22 @@ impl FlyoutPaint<'_> {
         let client = client(self.width, self.height);
         fill(dc, &client, p.tip_bg);
         frame(dc, &client, p.tip_border);
-        let inner = FLY_WIDTH - 2 * FLY_PAD_X;
         let kind = FlyoutKind::of(self.row);
+        let inner = kind.width - 2 * FLY_PAD_X;
 
         let ready = match self.processes {
             Processes::Ready(list) => Some(list),
             _ => None,
         };
-        // The CPU list needs two readings; until then it reads "Measuring…".
+        // The CPU and I/O lists need two readings; until then they read
+        // "Measuring…".
         let list: Option<&TopList> = ready.and_then(|l| match self.row {
             DetailRow::Cpu => l.cpu.as_ref(),
             DetailRow::Ram => Some(&l.memory),
+            DetailRow::Disk => l.io.as_ref(),
+        });
+        let io_total = list.map_or(0.0, |l| {
+            l.top.iter().map(|a| a.value).sum::<f64>() + l.others
         });
         let r = px.rect(FLY_PAD_X, FLY_PAD_Y, inner, FLY_HEADER_H);
         text(
@@ -718,15 +747,18 @@ impl FlyoutPaint<'_> {
             DT_RIGHT,
         );
 
+        // Only the I/O list can be empty while ready: nothing did any I/O.
+        let idle = list.is_some_and(|l| l.top.is_empty()) && self.row == DetailRow::Disk;
         match list {
-            Some(list) => {
+            Some(list) if !idle => {
                 for (i, app) in list.top.iter().enumerate() {
                     let top = FLY_LIST + i as i32 * FLY_ITEM_STEP;
-                    self.row(dc, &px, top, app, kind.widest_value);
+                    self.row(dc, &px, top, app, &kind, io_total);
                 }
             }
-            None => {
+            _ => {
                 let message = match self.processes {
+                    _ if idle => "No disk activity",
                     Processes::Unavailable => "Process list unavailable",
                     _ => "Measuring…",
                 };
@@ -739,7 +771,7 @@ impl FlyoutPaint<'_> {
         sep.bottom = sep.top + px.v(1).max(1);
         fill(dc, &sep, p.track);
 
-        if let Some(list) = list {
+        if let Some(list) = list.filter(|_| !idle) {
             let r = px.rect(FLY_PAD_X, FLY_OTHERS, inner, FLY_LINE_H);
             text(
                 dc,
@@ -749,7 +781,7 @@ impl FlyoutPaint<'_> {
                 "Other processes",
                 DT_LEFT,
             );
-            let (others, _) = self.value(list.others);
+            let (others, _) = self.value(list.others, io_total);
             text(dc, &self.fonts.detail, p.secondary, &r, &others, DT_RIGHT);
         }
 
@@ -764,14 +796,18 @@ impl FlyoutPaint<'_> {
         );
     }
 
-    /// Icon, name, "×N", value, and a thin bar of the app's share of all CPU
-    /// or of installed RAM.
-    fn row(&self, dc: HDC, px: &Px, top: i32, app: &AppUsage, widest_value: &str) {
+    /// Icon, name, "×N", the read / write split (Disk), value, and a thin bar
+    /// of the app's share of all CPU, of installed RAM or of all I/O.
+    fn row(&self, dc: HDC, px: &Px, top: i32, app: &AppUsage, kind: &FlyoutKind, io_total: f64) {
         let p = self.palette;
         let f = self.fonts;
-        let inner = FLY_WIDTH - 2 * FLY_PAD_X;
-        let (value, share) = self.value(app.value);
-        let load = Load::of(round_percent(share));
+        let inner = kind.width - 2 * FLY_PAD_X;
+        let (value, share) = self.value(app.value, io_total);
+        let load = if kind.colored {
+            Load::of(round_percent(share))
+        } else {
+            Load::Normal
+        };
 
         let r = px.rect(FLY_PAD_X, top, TIP_ICON, FLY_ROW_H);
         text(dc, &f.tip_icon, p.label, &r, glyph::APP, DT_CENTER);
@@ -779,9 +815,24 @@ impl FlyoutPaint<'_> {
         let row = px.rect(FLY_PAD_X, top, inner, FLY_ROW_H);
         text(dc, &f.value, load.text_color(p), &row, &value, DT_RIGHT);
 
-        // Name and count share what the widest value leaves free.
+        // The split sits in its own slot left of the widest value.
+        let mut right = row.right - text_width(dc, &f.value, kind.widest_value);
+        if let Some(widest_split) = kind.widest_split {
+            let split_right = right - px.v(FLY_COUNT_GAP);
+            if let Some((read, write)) = app.split {
+                let r = RECT {
+                    right: split_right,
+                    ..row
+                };
+                let split = io_split_text(read, write);
+                text(dc, &f.unit, p.stale_value, &r, &split, DT_RIGHT);
+            }
+            right = split_right - text_width(dc, &f.unit, widest_split);
+        }
+
+        // Name and count share what the value (and split) leave free.
         let left = row.left + px.v(FLY_NAME_X);
-        let right = row.right - text_width(dc, &f.value, widest_value) - px.v(FLY_VALUE_GAP);
+        let right = right - px.v(FLY_VALUE_GAP);
         let count = count_text(app.count);
         let count_w = count
             .as_deref()
