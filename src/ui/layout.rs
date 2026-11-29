@@ -174,6 +174,22 @@ pub const FLY_OTHERS: i32 = FLY_SEP + 1 + FLY_SECTION_GAP;
 pub const FLY_FOOTER: i32 = FLY_OTHERS + FLY_LINE_H + FLY_SECTION_GAP;
 pub const FLY_HEIGHT: i32 = FLY_FOOTER + FLY_LINE_H + FLY_PAD_Y;
 
+// ---- Files flyout (second level, beside the Disk flyout) ---------------------
+
+pub const FILES_WIDTH: i32 = 320;
+/// Gap between a file's name line, its folder line and its bar.
+pub const FILES_LINE_GAP: i32 = 3;
+pub const FILES_PATH_H: i32 = 13;
+pub const FILES_ITEM_H: i32 =
+    FLY_ROW_H + FILES_LINE_GAP + FILES_PATH_H + FILES_LINE_GAP + FLY_BAR_H;
+pub const FILES_ITEM_STEP: i32 = FILES_ITEM_H + FLY_ROW_GAP;
+pub const FILES_LIST_H: i32 = FLY_ROWS * FILES_ITEM_H + (FLY_ROWS - 1) * FLY_ROW_GAP;
+/// Tops relative to the Files flyout's top edge (header and list as in FLY_*).
+pub const FILES_SEP: i32 = FLY_LIST + FILES_LIST_H + FLY_SECTION_GAP;
+pub const FILES_OTHERS: i32 = FILES_SEP + 1 + FLY_SECTION_GAP;
+pub const FILES_FOOTER: i32 = FILES_OTHERS + FLY_LINE_H + FLY_SECTION_GAP;
+pub const FILES_HEIGHT: i32 = FILES_FOOTER + FLY_LINE_H + FLY_PAD_Y;
+
 // ---- Math ------------------------------------------------------------------
 
 /// Filled part of a bar `track` pixels wide at `percent` (0–100).
@@ -219,6 +235,58 @@ pub fn flyout_width(row: DetailRow) -> i32 {
         DetailRow::Cpu | DetailRow::Ram => FLY_WIDTH,
         DetailRow::Disk => FLY_WIDTH_WIDE,
     }
+}
+
+/// Top of app row `i` of a flyout, relative to the flyout's top edge.
+pub fn proc_row_top(i: usize) -> i32 {
+    FLY_LIST + i as i32 * FLY_ITEM_STEP
+}
+
+/// Files flyout top relative to the Disk flyout top, lined up with app row `i`.
+pub fn files_top_offset(i: usize) -> i32 {
+    proc_row_top(i) - FLY_ALIGN
+}
+
+/// Screen rect of app row `i` of the Disk flyout, with the highlight margin
+/// (also its hover hot zone).
+pub fn proc_row_rect(flyout: &RECT, i: usize, dpi: u32) -> RECT {
+    let v = |px| scale(px, dpi);
+    let top = proc_row_top(i);
+    RECT {
+        left: flyout.left + v(FLY_PAD_X - ROW_HOT_X),
+        top: flyout.top + v(top - ROW_HOT_Y),
+        right: flyout.right - v(FLY_PAD_X - ROW_HOT_X),
+        bottom: flyout.top + v(top + FLY_ITEM_H + ROW_HOT_Y),
+    }
+}
+
+/// Top-left of the Files flyout: `gap` px beyond the Disk flyout on the side
+/// it already extends to (right of the tooltip, or left when it was flipped);
+/// else on the other side of the tooltip + flyout pair; else clamped into the
+/// work area. Its top is `top_offset` px below the flyout's top, kept inside.
+pub fn files_origin(
+    tip: &RECT,
+    flyout: &RECT,
+    work: &RECT,
+    width: i32,
+    height: i32,
+    gap: i32,
+    top_offset: i32,
+) -> POINT {
+    let to_right = flyout.left >= tip.left;
+    let right = tip.right.max(flyout.right) + gap;
+    let left = tip.left.min(flyout.left) - gap - width;
+    let fits_right = right + width <= work.right;
+    let fits_left = left >= work.left;
+    let x = match (to_right, fits_right, fits_left) {
+        (true, true, _) | (false, true, false) => right,
+        (false, _, true) | (true, false, true) => left,
+        _ => (work.right - width).max(work.left),
+    };
+    let y = (flyout.top + top_offset)
+        .min(work.bottom - height)
+        .max(work.top);
+    POINT { x, y }
 }
 
 /// Top-left of the details flyout: `gap` px right of the tooltip, its top
@@ -300,10 +368,14 @@ pub struct HoverRects {
     pub close: RECT,
     pub tip: Option<RECT>,
     pub flyout: Option<RECT>,
+    /// App rows of the flyout that open the Files flyout (Disk flyout only).
+    pub proc_rows: usize,
+    pub files: Option<RECT>,
 }
 
 /// Where the cursor is, for the hover logic. The gap between the strip and the
-/// tooltip counts as the tooltip, the gap between tooltip and flyout as the flyout.
+/// tooltip counts as the tooltip, the gap between tooltip and flyout as the
+/// flyout, the gap between flyout and Files flyout as the Files flyout.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HoverSpot {
     Outside,
@@ -312,11 +384,31 @@ pub enum HoverSpot {
     /// A tooltip detail row (opens the flyout for that row).
     Row(DetailRow),
     Flyout,
+    /// App row `i` of the Disk flyout (opens the Files flyout for that app).
+    ProcRow(usize),
+    Files,
 }
 
 pub fn hover_spot(pt: POINT, r: &HoverRects, dpi: u32) -> HoverSpot {
+    if let (Some(flyout), Some(files)) = (&r.flyout, &r.files) {
+        let bridge = h_bridge(flyout, files);
+        // Only a bridge between neighbors (not across the tooltip).
+        let adjacent = bridge.right - bridge.left <= scale(2 * FLY_GAP, dpi);
+        if contains(files, pt) || (adjacent && contains(&bridge, pt)) {
+            return HoverSpot::Files;
+        }
+    }
     if let (Some(tip), Some(flyout)) = (&r.tip, &r.flyout) {
-        if contains(flyout, pt) || contains(&h_bridge(tip, flyout), pt) {
+        if contains(flyout, pt) {
+            // The first row wins the 1 px where neighboring hot rects meet.
+            if let Some(i) =
+                (0..r.proc_rows).find(|&i| contains(&proc_row_rect(flyout, i, dpi), pt))
+            {
+                return HoverSpot::ProcRow(i);
+            }
+            return HoverSpot::Flyout;
+        }
+        if contains(&h_bridge(tip, flyout), pt) {
             return HoverSpot::Flyout;
         }
     }
@@ -494,6 +586,8 @@ mod tests {
             close: rect(558, 20, 580, 42),
             tip: Some(rect(100, 52, 364, 408)),
             flyout: Some(rect(370, 76, 618, 330)),
+            proc_rows: 0,
+            files: None,
         }
     }
 
@@ -541,6 +635,8 @@ mod tests {
             close: rect(558, 994, 580, 1016),
             tip: Some(rect(100, 628, 364, 984)),
             flyout: None,
+            proc_rows: 0,
+            files: None,
         };
         assert_eq!(hover_spot(POINT { x: 200, y: 987 }, &r, 96), HoverSpot::Tip);
         assert_eq!(
@@ -568,6 +664,90 @@ mod tests {
             hover_spot(POINT { x: 500, y: 300 }, &r, 96),
             HoverSpot::Outside
         );
+    }
+
+    #[test]
+    fn files_flyout_matches_design() {
+        assert_eq!(FILES_ITEM_H, 37);
+        assert_eq!(FILES_LIST_H, 221);
+        assert_eq!(FILES_SEP, 266);
+        assert_eq!(FILES_OTHERS, 277);
+        assert_eq!(FILES_FOOTER, 302);
+        assert_eq!(FILES_HEIGHT, 329);
+        // Design: Disk flyout at 117, Files flyout at 143 for the first app row.
+        assert_eq!(
+            flyout_top_offset(DetailRow::Disk) + files_top_offset(0),
+            143
+        );
+        assert_eq!(files_top_offset(1), 57);
+    }
+
+    #[test]
+    fn proc_rows_cover_the_row_and_its_highlight() {
+        let fly = rect(370, 169, 670, 423); // Disk flyout, 300 wide
+        assert_eq!(proc_row_rect(&fly, 0, 96), rect(378, 199, 662, 231));
+        assert_eq!(proc_row_rect(&fly, 1, 96), rect(378, 230, 662, 262));
+    }
+
+    #[test]
+    fn files_origin_follows_the_flyout_side() {
+        let work = rect(0, 0, 1920, 1040);
+        let tip = rect(100, 52, 364, 408);
+        let fly = rect(370, 169, 670, 423);
+        let pt = files_origin(&tip, &fly, &work, 320, 329, 6, 26);
+        assert_eq!((pt.x, pt.y), (676, 195));
+        // Flyout flipped left of the tooltip: files further left.
+        let tip = rect(1640, 52, 1904, 408);
+        let fly = rect(1334, 169, 1634, 423);
+        assert_eq!(files_origin(&tip, &fly, &work, 320, 329, 6, 26).x, 1008);
+        // No room to the right: the other side of the pair.
+        let tip = rect(1300, 52, 1564, 408);
+        let fly = rect(1570, 169, 1870, 423);
+        assert_eq!(files_origin(&tip, &fly, &work, 320, 329, 6, 26).x, 974);
+        // No room anywhere: clamped.
+        let narrow = rect(0, 0, 900, 1040);
+        let tip = rect(10, 52, 274, 408);
+        let fly = rect(280, 169, 580, 423);
+        assert_eq!(files_origin(&tip, &fly, &narrow, 320, 329, 6, 26).x, 580);
+        // Vertical clamp at the bottom.
+        let low = rect(280, 900, 580, 1154);
+        assert_eq!(files_origin(&tip, &low, &work, 320, 329, 6, 26).y, 711);
+    }
+
+    #[test]
+    fn hover_spot_finds_app_rows_and_the_files_flyout() {
+        let r = HoverRects {
+            flyout: Some(rect(370, 169, 670, 423)),
+            proc_rows: 3,
+            files: Some(rect(676, 195, 996, 524)),
+            ..spots()
+        };
+        let at = |x, y| hover_spot(POINT { x, y }, &r, 96);
+        assert_eq!(at(500, 210), HoverSpot::ProcRow(0));
+        assert_eq!(at(500, 230), HoverSpot::ProcRow(0)); // rows meet: first wins
+        assert_eq!(at(500, 231), HoverSpot::ProcRow(1));
+        assert_eq!(at(500, 270), HoverSpot::ProcRow(2));
+        assert_eq!(at(500, 300), HoverSpot::Flyout); // below the listed rows
+        assert_eq!(at(500, 180), HoverSpot::Flyout); // header
+        assert_eq!(at(673, 210), HoverSpot::Files); // flyout ↔ files gap
+        assert_eq!(at(800, 400), HoverSpot::Files);
+        // Without a list, rows are plain flyout.
+        let r = HoverRects { proc_rows: 0, ..r };
+        assert_eq!(
+            hover_spot(POINT { x: 500, y: 210 }, &r, 96),
+            HoverSpot::Flyout
+        );
+    }
+
+    #[test]
+    fn files_bridge_does_not_span_the_tooltip() {
+        // Files flyout on the far side of the tooltip from the Disk flyout.
+        let r = HoverRects {
+            flyout: Some(rect(370, 169, 670, 423)),
+            files: Some(rect(0, 195, 94, 524)),
+            ..spots()
+        };
+        assert_eq!(hover_spot(POINT { x: 200, y: 250 }, &r, 96), HoverSpot::Tip);
     }
 
     #[test]

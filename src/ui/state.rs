@@ -43,6 +43,19 @@ pub struct Ui {
     pub flyout_last_inside: Option<Instant>,
     /// The row the tooltip highlights (hovered, else the open flyout's row).
     pub hot_row: Option<DetailRow>,
+    /// Files flyout popup (top files of one app), opened from an app row of
+    /// the Disk flyout.
+    pub files: HWND,
+    /// The app it shows (lowercase image name) and the row index it opened
+    /// at, which fixes its position; `None` while it is hidden.
+    pub files_app: Option<(String, usize)>,
+    /// The Disk flyout app row the cursor rests on and since when.
+    pub proc_since: Option<(usize, Instant)>,
+    /// Last poll that found the cursor on an app row or the Files flyout.
+    pub files_last_inside: Option<Instant>,
+    /// The app row the Disk flyout highlights (hovered, else the Files
+    /// flyout's app).
+    pub hot_proc: Option<usize>,
     /// Cursor is over the close button itself.
     pub close_hovered: bool,
     /// The panel is the active (foreground) window.

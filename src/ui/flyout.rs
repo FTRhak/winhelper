@@ -5,11 +5,17 @@
 //! docs/plans/disk-details.md), lined up with that row; the Disk kind is wider.
 //! Like the tooltip it never activates; it takes the mouse so the cursor can
 //! rest on it.
+//!
+//! A second window of the same class is the Files flyout: resting on an app row
+//! of the Disk flyout opens it beside that flyout with the app's top files
+//! (docs/plans/disk-files-details.md).
 
 use std::time::Duration;
 
 use windows::core::{w, Result, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    COLORREF, ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, InvalidateRect, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -23,9 +29,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::gdi::{BackBuffer, PaintGuard};
 use super::layout::{
-    flyout_origin, flyout_top_offset, flyout_width, DetailRow, FLY_GAP, FLY_HEIGHT,
+    files_origin, files_top_offset, flyout_origin, flyout_top_offset, flyout_width, DetailRow,
+    FILES_HEIGHT, FILES_WIDTH, FLY_GAP, FLY_HEIGHT,
 };
-use super::paint::FlyoutPaint;
+use super::paint::{FilesPaint, FlyoutPaint};
 use super::{scale, state, window};
 
 const CLASS_NAME: PCWSTR = w!("WinHelper.Flyout");
@@ -36,6 +43,8 @@ pub const DELAY: Duration = Duration::from_millis(300);
 /// diagonal move from a row to the flyout does not close it.
 pub const GRACE: Duration = Duration::from_millis(200);
 
+/// Creates a flyout window (the details flyout, then the Files flyout); the
+/// class is registered on the first call.
 pub fn create(instance: HINSTANCE, owner: HWND) -> Result<HWND> {
     // SAFETY: standard window creation on the UI thread.
     unsafe {
@@ -49,7 +58,10 @@ pub fn create(instance: HINSTANCE, owner: HWND) -> Result<HWND> {
             ..Default::default()
         };
         if RegisterClassExW(&class) == 0 {
-            return Err(windows::core::Error::from_win32());
+            let err = windows::core::Error::from_win32();
+            if err.code() != ERROR_CLASS_ALREADY_EXISTS.to_hresult() {
+                return Err(err);
+            }
         }
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOACTIVATE,
@@ -75,42 +87,71 @@ fn size(row: DetailRow, dpi: u32) -> (i32, i32) {
     (scale(flyout_width(row), dpi), scale(FLY_HEIGHT, dpi))
 }
 
+fn rect_of(hwnd: HWND) -> Option<RECT> {
+    let mut r = RECT::default();
+    // SAFETY: the window belongs to this thread.
+    unsafe { GetWindowRect(hwnd, &mut r) }.ok().map(|_| r)
+}
+
+/// Work area of the monitor `hwnd` is on.
+fn work_area(hwnd: HWND) -> RECT {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain FFI with a valid out pointer.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let _ = GetMonitorInfoW(monitor, &mut info);
+    }
+    info.rcWork
+}
+
+/// Moves `popup` to `(x, y, w, h)`, repaints and shows it.
+fn place(popup: HWND, x: i32, y: i32, w: i32, h: i32) {
+    // SAFETY: the window belongs to this thread.
+    unsafe {
+        let _ = SetWindowPos(popup, None, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+        let _ = InvalidateRect(popup, None, false);
+        let _ = ShowWindow(popup, SW_SHOWNOACTIVATE);
+    }
+}
+
 /// Places the flyout beside the tooltip, lined up with `row` and sized for its
 /// content, and shows it (or just moves, resizes and repaints it).
 pub fn show_beside(flyout: HWND, tip: HWND, row: DetailRow, dpi: u32) {
     let (w, h) = size(row, dpi);
-    // SAFETY: both windows belong to this thread.
-    unsafe {
-        let mut tip_rect = RECT::default();
-        if GetWindowRect(tip, &mut tip_rect).is_err() {
-            return;
-        }
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let monitor = MonitorFromWindow(tip, MONITOR_DEFAULTTONEAREST);
-        let _ = GetMonitorInfoW(monitor, &mut info);
-        let pt = flyout_origin(
-            &tip_rect,
-            &info.rcWork,
-            w,
-            h,
-            scale(FLY_GAP, dpi),
-            scale(flyout_top_offset(row), dpi),
-        );
-        let _ = SetWindowPos(
-            flyout,
-            None,
-            pt.x,
-            pt.y,
-            w,
-            h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        );
-        let _ = InvalidateRect(flyout, None, false);
-        let _ = ShowWindow(flyout, SW_SHOWNOACTIVATE);
-    }
+    let Some(tip_rect) = rect_of(tip) else {
+        return;
+    };
+    let pt = flyout_origin(
+        &tip_rect,
+        &work_area(tip),
+        w,
+        h,
+        scale(FLY_GAP, dpi),
+        scale(flyout_top_offset(row), dpi),
+    );
+    place(flyout, pt.x, pt.y, w, h);
+}
+
+/// Places the Files flyout beside the Disk flyout, lined up with its app row
+/// `index`, and shows it (or just moves and repaints it).
+pub fn show_files_beside(files: HWND, flyout: HWND, tip: HWND, index: usize, dpi: u32) {
+    let (Some(tip_rect), Some(fly_rect)) = (rect_of(tip), rect_of(flyout)) else {
+        return;
+    };
+    let (w, h) = (scale(FILES_WIDTH, dpi), scale(FILES_HEIGHT, dpi));
+    let pt = files_origin(
+        &tip_rect,
+        &fly_rect,
+        &work_area(flyout),
+        w,
+        h,
+        scale(FLY_GAP, dpi),
+        scale(files_top_offset(index), dpi),
+    );
+    place(files, pt.x, pt.y, w, h);
 }
 
 pub fn hide(flyout: HWND) {
@@ -126,6 +167,31 @@ fn on_paint(hwnd: HWND) {
         return;
     }
     state::with(|ui| {
+        if hwnd == ui.files {
+            let Some((key, _)) = &ui.files_app else {
+                return;
+            };
+            let (width, height) = (scale(FILES_WIDTH, ui.dpi), scale(FILES_HEIGHT, ui.dpi));
+            let Some(buffer) = BackBuffer::new(guard.hdc, width, height) else {
+                return;
+            };
+            let app = ui
+                .view
+                .io_list()
+                .and_then(|l| l.top.iter().find(|a| &a.key == key));
+            FilesPaint {
+                width,
+                height,
+                dpi: ui.dpi,
+                palette: ui.theme.palette(),
+                fonts: &ui.fonts,
+                app,
+                files: &ui.view.files,
+            }
+            .draw(buffer.dc);
+            buffer.blit(guard.hdc);
+            return;
+        }
         let Some(row) = ui.flyout_row else {
             return;
         };
@@ -142,6 +208,7 @@ fn on_paint(hwnd: HWND) {
             row,
             processes: &ui.view.processes,
             ram_total: ui.view.ram.map(|m| m.total),
+            hot_proc: ui.hot_proc.filter(|_| row == DetailRow::Disk),
         }
         .draw(buffer.dc);
         buffer.blit(guard.hdc);

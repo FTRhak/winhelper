@@ -4,7 +4,7 @@
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, FW_NORMAL, FW_SEMIBOLD, HDC,
+    DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_PATH_ELLIPSIS, DT_RIGHT, FW_NORMAL, FW_SEMIBOLD, HDC,
 };
 
 use super::gdi::{fill, frame, round_rect, text, text_width, Font};
@@ -12,10 +12,11 @@ use super::layout::*;
 use super::scale;
 use super::theme::{Heat, Load, Palette};
 use super::view::{
-    clamp_share, compact_percent, compact_temp, count_text, disk_rates_text, footer_text, io_share,
-    io_split_text, memory_share, memory_size_text, memory_text, percent_text, process_percent,
-    rate_parts, rate_text, round_celsius, round_percent, running_text, temp_text, AppUsage,
-    PanelView, Processes, Status, TopList,
+    clamp_share, compact_percent, compact_temp, count_text, disk_rates_text, file_name,
+    files_header, folder, footer_text, io_share, io_split_text, memory_share, memory_size_text,
+    memory_text, percent_text, process_percent, rate_parts, rate_text, round_celsius,
+    round_percent, running_text, temp_text, AppUsage, FileUsage, Files, PanelView, Processes,
+    Status, TopList,
 };
 
 /// Segoe MDL2 Assets code points (also present in Segoe Fluent Icons).
@@ -31,6 +32,8 @@ mod glyph {
     pub const CLOSE: &str = "\u{E8BB}";
     /// AppIconDefault: generic app icon in the details flyout.
     pub const APP: &str = "\u{ECAA}";
+    /// Page: file icon in the Files flyout.
+    pub const FILE: &str = "\u{E7C3}";
 }
 
 /// Fonts for one DPI; recreated on WM_DPICHANGED.
@@ -55,6 +58,8 @@ pub struct Fonts {
     small: Font,
     /// Segoe UI 10 px semibold: section headers and the country tag.
     caption: Font,
+    /// Segoe UI 10 px: file folders in the Files flyout.
+    path: Font,
     /// Segoe UI sized so "●" is a `DOT`-wide status dot.
     dot: Font,
 }
@@ -75,6 +80,7 @@ impl Fonts {
             text: Font::new(w!("Segoe UI"), px(12), normal),
             small: Font::new(w!("Segoe UI"), px(11), normal),
             caption: Font::new(w!("Segoe UI"), px(10), semibold),
+            path: Font::new(w!("Segoe UI"), px(10), normal),
             dot: Font::new(w!("Segoe UI"), px(DOT + 4), normal),
         }
     }
@@ -308,6 +314,42 @@ impl StripPaint<'_> {
     }
 }
 
+/// Hover highlight of a row whose content is at `(left, top, width, height)`
+/// (design px): drawn behind the row, so the content keeps its place.
+fn row_highlight(dc: HDC, px: &Px, p: &Palette, left: i32, top: i32, width: i32, height: i32) {
+    let outer = px.rect(
+        left - ROW_HOT_X,
+        top - ROW_HOT_Y,
+        width + 2 * ROW_HOT_X,
+        height + 2 * ROW_HOT_Y,
+    );
+    let border = px.v(1).max(1);
+    let radius = px.v(ROW_HOT_RADIUS);
+    round_rect(dc, &outer, radius, p.row_hover_border);
+    let inside = RECT {
+        left: outer.left + border,
+        top: outer.top + border,
+        right: outer.right - border,
+        bottom: outer.bottom - border,
+    };
+    round_rect(dc, &inside, (radius - border).max(0), p.row_hover);
+}
+
+/// A thin bar: the track and `share` (0–100) of it filled in `color`.
+fn share_bar(dc: HDC, track: &RECT, share: f32, track_color: COLORREF, color: COLORREF) {
+    let radius = (track.bottom - track.top) / 2;
+    round_rect(dc, track, radius, track_color);
+    let width = track.right - track.left;
+    let filled = (width as f32 * share / 100.0).round() as i32;
+    if filled > 0 {
+        let bar = RECT {
+            right: track.left + filled.min(width),
+            ..*track
+        };
+        round_rect(dc, &bar, radius, color);
+    }
+}
+
 /// The detail tooltip shown while hovering the strip.
 pub struct TipPaint<'a> {
     pub width: i32,
@@ -332,23 +374,7 @@ impl TipPaint<'_> {
         let v = self.view;
 
         if let Some(row) = self.hot_row {
-            // Drawn behind the row; the row content keeps its place.
-            let outer = px.rect(
-                TIP_PAD_X - ROW_HOT_X,
-                row.top() - ROW_HOT_Y,
-                inner + 2 * ROW_HOT_X,
-                TIP_METRIC_H + 2 * ROW_HOT_Y,
-            );
-            let border = px.v(1).max(1);
-            let radius = px.v(ROW_HOT_RADIUS);
-            round_rect(dc, &outer, radius, p.row_hover_border);
-            let inside = RECT {
-                left: outer.left + border,
-                top: outer.top + border,
-                right: outer.right - border,
-                bottom: outer.bottom - border,
-            };
-            round_rect(dc, &inside, (radius - border).max(0), p.row_hover);
+            row_highlight(dc, &px, p, TIP_PAD_X, row.top(), inner, TIP_METRIC_H);
         }
 
         let r = px.rect(TIP_PAD_X, TIP_SYS_HEADER, inner, TIP_HEADER_H);
@@ -689,6 +715,8 @@ pub struct FlyoutPaint<'a> {
     pub processes: &'a Processes,
     /// Installed RAM in bytes, for the memory bars; `None` leaves them empty.
     pub ram_total: Option<u64>,
+    /// App row to highlight (hovered, or its Files flyout is open).
+    pub hot_proc: Option<usize>,
 }
 
 impl FlyoutPaint<'_> {
@@ -751,6 +779,9 @@ impl FlyoutPaint<'_> {
         let idle = list.is_some_and(|l| l.top.is_empty()) && self.row == DetailRow::Disk;
         match list {
             Some(list) if !idle => {
+                if let Some(i) = self.hot_proc.filter(|&i| i < list.top.len()) {
+                    row_highlight(dc, &px, p, FLY_PAD_X, proc_row_top(i), inner, FLY_ITEM_H);
+                }
                 for (i, app) in list.top.iter().enumerate() {
                     let top = FLY_LIST + i as i32 * FLY_ITEM_STEP;
                     self.row(dc, &px, top, app, &kind, io_total);
@@ -861,17 +892,185 @@ impl FlyoutPaint<'_> {
         }
 
         let track = px.rect(FLY_PAD_X, top + FLY_ROW_H + FLY_BAR_GAP, inner, FLY_BAR_H);
-        let radius = (track.bottom - track.top) / 2;
-        round_rect(dc, &track, radius, p.track);
-        let width = track.right - track.left;
-        let filled = (width as f32 * share / 100.0).round() as i32;
-        if filled > 0 {
-            let bar = RECT {
-                right: track.left + filled.min(width),
-                ..track
+        share_bar(dc, &track, share, p.track, load.bar_color(p));
+    }
+}
+
+/// The Files flyout: the top files of one app of the Disk flyout, each with
+/// its folder, read / write split, rate and share of the app's file I/O.
+pub struct FilesPaint<'a> {
+    pub width: i32,
+    pub height: i32,
+    pub dpi: u32,
+    pub palette: &'a Palette,
+    pub fonts: &'a Fonts,
+    /// The app, as listed in the Disk flyout (`None` once it left the list:
+    /// the header then shows no name).
+    pub app: Option<&'a AppUsage>,
+    pub files: &'a Files,
+}
+
+impl FilesPaint<'_> {
+    pub fn draw(&self, dc: HDC) {
+        let p = self.palette;
+        let f = self.fonts;
+        let px = Px { dpi: self.dpi };
+        let client = client(self.width, self.height);
+        fill(dc, &client, p.tip_bg);
+        frame(dc, &client, p.tip_border);
+        let inner = FILES_WIDTH - 2 * FLY_PAD_X;
+
+        let list = match self.files {
+            Files::Ready(list) if !list.top.is_empty() => Some(list),
+            _ => None,
+        };
+        let r = px.rect(FLY_PAD_X, FLY_PAD_Y, inner, FLY_HEADER_H);
+        text(dc, &f.caption, p.secondary, &r, "FILES", DT_LEFT);
+        if let Some(app) = self.app {
+            let files = match self.files {
+                Files::Ready(l) => Some(l.files),
+                _ => None,
             };
-            round_rect(dc, &bar, radius, load.bar_color(p));
+            let header = files_header(&app.name, app.count, files);
+            let r = RECT {
+                left: r.left + px.v(48),
+                ..r
+            };
+            text(
+                dc,
+                &f.caption,
+                p.stale_value,
+                &r,
+                &header,
+                DT_RIGHT | DT_END_ELLIPSIS,
+            );
         }
+
+        match list {
+            Some(list) => {
+                let total = list.top.iter().map(|u| u.read + u.write).sum::<f64>() + list.others;
+                for (i, file) in list.top.iter().enumerate() {
+                    let top = FLY_LIST + i as i32 * FILES_ITEM_STEP;
+                    self.row(dc, &px, top, file, total);
+                }
+            }
+            None => {
+                let (first, second) = match self.files {
+                    Files::Ready(_) => ("No file activity", None),
+                    Files::Denied => (
+                        "Needs administrator rights",
+                        Some("Run WinHelper as administrator to see files"),
+                    ),
+                    Files::Unavailable => ("File tracing unavailable", None),
+                    Files::Off | Files::Measuring => ("Measuring…", None),
+                };
+                let mid = FLY_LIST + FILES_LIST_H / 2;
+                match second {
+                    None => {
+                        let r = px.rect(FLY_PAD_X, FLY_LIST, inner, FILES_LIST_H);
+                        text(dc, &f.small, p.secondary, &r, first, DT_CENTER);
+                    }
+                    Some(second) => {
+                        let r = px.rect(FLY_PAD_X, mid - FLY_LINE_H, inner, FLY_LINE_H);
+                        text(dc, &f.small, p.secondary, &r, first, DT_CENTER);
+                        let r = px.rect(FLY_PAD_X, mid + 2, inner, FLY_LINE_H);
+                        text(
+                            dc,
+                            &f.small,
+                            p.stale_value,
+                            &r,
+                            second,
+                            DT_CENTER | DT_END_ELLIPSIS,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut sep = px.rect(FLY_PAD_X, FILES_SEP, inner, 1);
+        sep.bottom = sep.top + px.v(1).max(1);
+        fill(dc, &sep, p.track);
+
+        if let Some(list) = list {
+            let r = px.rect(FLY_PAD_X, FILES_OTHERS, inner, FLY_LINE_H);
+            text(dc, &f.small, p.secondary, &r, "Other files", DT_LEFT);
+            let others = rate_text(list.others);
+            text(dc, &f.detail, p.secondary, &r, &others, DT_RIGHT);
+        }
+
+        let r = px.rect(FLY_PAD_X, FILES_FOOTER, inner, FLY_LINE_H);
+        text(
+            dc,
+            &f.small,
+            p.stale_value,
+            &r,
+            "File reads + writes of this app · updates every 1 s",
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+    }
+
+    /// Icon, file name, read / write split and rate; the folder below; then a
+    /// bar of the file's share of the app's file I/O.
+    fn row(&self, dc: HDC, px: &Px, top: i32, file: &FileUsage, total: f64) {
+        let p = self.palette;
+        let f = self.fonts;
+        let inner = FILES_WIDTH - 2 * FLY_PAD_X;
+        let rate = file.read + file.write;
+
+        let r = px.rect(FLY_PAD_X, top, TIP_ICON, FLY_ROW_H);
+        text(dc, &f.tip_icon, p.label, &r, glyph::FILE, DT_CENTER);
+
+        let row = px.rect(FLY_PAD_X, top, inner, FLY_ROW_H);
+        text(dc, &f.value, p.value, &row, &rate_text(rate), DT_RIGHT);
+        let split_right = row.right - text_width(dc, &f.value, "999 KB/s") - px.v(FLY_COUNT_GAP);
+        let r = RECT {
+            right: split_right,
+            ..row
+        };
+        let split = io_split_text(file.read, file.write);
+        text(dc, &f.unit, p.stale_value, &r, &split, DT_RIGHT);
+
+        let left = row.left + px.v(FLY_NAME_X);
+        let right = split_right - text_width(dc, &f.unit, "R 999 · W 999") - px.v(FLY_VALUE_GAP);
+        let r = RECT { left, right, ..row };
+        text(
+            dc,
+            &f.text,
+            p.value,
+            &r,
+            file_name(&file.path),
+            DT_LEFT | DT_END_ELLIPSIS,
+        );
+
+        let path_top = top + FLY_ROW_H + FILES_LINE_GAP;
+        let r = px.rect(
+            FLY_PAD_X + FLY_NAME_X,
+            path_top,
+            inner - FLY_NAME_X,
+            FILES_PATH_H,
+        );
+        text(
+            dc,
+            &f.path,
+            p.stale_value,
+            &r,
+            folder(&file.path),
+            DT_LEFT | DT_PATH_ELLIPSIS,
+        );
+
+        let track = px.rect(
+            FLY_PAD_X,
+            path_top + FILES_PATH_H + FILES_LINE_GAP,
+            inner,
+            FLY_BAR_H,
+        );
+        share_bar(
+            dc,
+            &track,
+            io_share(rate, total),
+            p.track,
+            Load::Normal.bar_color(p),
+        );
     }
 }
 

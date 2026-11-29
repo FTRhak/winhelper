@@ -40,6 +40,8 @@ pub const TOP_N: usize = 5;
 #[derive(Clone, Debug, PartialEq)]
 pub struct AppUsage {
     pub name: String,
+    /// Lowercase image name: identifies the app across samples.
+    pub key: String,
     /// Live processes in the group.
     pub count: u32,
     /// % of all CPU (0–100) in a CPU list, bytes of private working set in a
@@ -258,6 +260,15 @@ fn rank_io(prev: &HashMap<Key, Counters>, now: &[Entry], secs: f64, n: usize) ->
     Some(ranking)
 }
 
+/// PIDs whose lowercase image is `key`.
+fn pids_of(processes: &[(u32, String)], key: &str) -> Vec<u32> {
+    processes
+        .iter()
+        .filter(|(_, image)| image == key)
+        .map(|(pid, _)| *pid)
+        .collect()
+}
+
 /// Task Manager names of system processes that a non-elevated process cannot
 /// open, so their version resource is out of reach.
 const KNOWN: &[(&str, &str)] = &[
@@ -391,6 +402,8 @@ pub struct ProcSampler {
     last_memory: Option<(TopList, u32)>,
     /// Lowercase image → (display name, last reading it was used).
     names: HashMap<String, (String, u64)>,
+    /// (PID, lowercase image) of the last reading, for the Files flyout.
+    last_pids: Vec<(u32, String)>,
     tick: u64,
 }
 
@@ -412,8 +425,14 @@ impl ProcSampler {
             taken: Instant::now(),
             last_memory: None,
             names: HashMap::new(),
+            last_pids: Vec::new(),
             tick: 0,
         })
+    }
+
+    /// PIDs of the app `key` (lowercase image name) in the last reading.
+    pub fn pids_of(&self, key: &str) -> Vec<u32> {
+        pids_of(&self.last_pids, key)
     }
 
     /// Takes the first reading if there is none yet, so the next `sample`
@@ -464,6 +483,11 @@ impl ProcSampler {
         let memory = rank_memory(&entries, TOP_N);
         let running = memory.running;
         self.store(&entries);
+        self.last_pids = entries
+            .iter()
+            .filter(|e| e.pid != 0)
+            .map(|e| (e.pid, e.image.to_lowercase()))
+            .collect();
         let cpu = cpu.map(|r| self.named(r));
         let io = io.map(|r| self.named_io(r));
         let memory = self.named(memory);
@@ -493,6 +517,7 @@ impl ProcSampler {
             .into_iter()
             .map(|r| AppUsage {
                 name: self.display_name(&r.image, &r.pids),
+                key: r.image.to_lowercase(),
                 count: r.count,
                 value: r.value,
                 split: split.then_some((r.parts[0], r.parts[1])),
@@ -795,6 +820,17 @@ mod tests {
         // With room for all four, the idle one is still left out.
         let r = rank_io(&before, &now, 1.0, 5).unwrap();
         assert_eq!(r.top.len(), 3);
+    }
+
+    #[test]
+    fn pids_of_an_app() {
+        let p = [
+            (10, "msedge.exe".to_owned()),
+            (11, "code.exe".to_owned()),
+            (12, "msedge.exe".to_owned()),
+        ];
+        assert_eq!(pids_of(&p, "msedge.exe"), [10, 12]);
+        assert!(pids_of(&p, "missing.exe").is_empty());
     }
 
     #[test]

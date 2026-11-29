@@ -5,7 +5,7 @@
 //! (`window::on_netinfo`). Until data arrives every field is `None` and the
 //! UI renders its "unavailable" state.
 
-pub use crate::metrics::{AppUsage, Disk, Memory, ProcessList, Processes, TopList, Traffic};
+pub use crate::metrics::{AppUsage, Disk, FileUsage, Files, Memory, Processes, TopList, Traffic};
 use crate::net::NetInfo;
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -59,9 +59,21 @@ pub struct PanelView {
     /// Internet access as Windows reports it; `None` when unknown.
     pub online: Option<bool>,
     pub net: NetView,
-    /// Top apps by CPU and memory for the details flyout; `Off` while the
+    /// Top apps by CPU, memory and I/O for the details flyout; `Off` while the
     /// tooltip is closed.
     pub processes: Processes,
+    /// Top files of the app the Files flyout shows; `Off` while it is closed.
+    pub files: Files,
+}
+
+impl PanelView {
+    /// The I/O list of the Disk flyout, if there is one.
+    pub fn io_list(&self) -> Option<&TopList> {
+        match &self.processes {
+            Processes::Ready(list) => list.io.as_ref(),
+            _ => None,
+        }
+    }
 }
 
 /// Internet status shown by the globe and the tooltip header.
@@ -268,6 +280,41 @@ pub fn memory_share(bytes: f64, total: u64) -> f32 {
     (bytes / total as f64 * 100.0).clamp(0.0, 100.0) as f32
 }
 
+/// Last component of a path: "C:\a\b.db" → "b.db"; a root keeps its drive.
+pub fn file_name(path: &str) -> &str {
+    let trimmed = path.trim_end_matches('\\');
+    match trimmed.rfind('\\') {
+        Some(i) if i + 1 < trimmed.len() => &trimmed[i + 1..],
+        _ => trimmed,
+    }
+}
+
+/// Folder of a path: "C:\a\b.db" → "C:\a"; "C:\b.db" → "C:\"; no folder → "".
+pub fn folder(path: &str) -> &str {
+    match path.trim_end_matches('\\').rfind('\\') {
+        // Keep the backslash after a drive letter.
+        Some(i) if i > 0 && path[..i].ends_with(':') => &path[..=i],
+        Some(i) => &path[..i],
+        None => "",
+    }
+}
+
+/// Files flyout header detail: "Microsoft Edge ×14 · 38 files", or without the
+/// file count before data.
+pub fn files_header(name: &str, count: u32, files: Option<u32>) -> String {
+    let mut s = name.to_owned();
+    if let Some(c) = count_text(count) {
+        s.push(' ');
+        s.push_str(&c);
+    }
+    match files {
+        Some(1) => s.push_str(" · 1 file"),
+        Some(n) => s.push_str(&format!(" · {n} files")),
+        None => {}
+    }
+    s
+}
+
 /// Share of all I/O (`total`, bytes/s) that `value` takes, 0–100; 0 for no I/O.
 pub fn io_share(value: f64, total: f64) -> f32 {
     if !value.is_finite() || !total.is_finite() || total <= 0.0 {
@@ -411,6 +458,28 @@ mod tests {
         assert_eq!(io_split_text(f64::NAN, -5.0), "R 0 · W 0");
         // The widest form fits the "R 999 · W 999" slot.
         assert_eq!(io_split_text(500.0 * MIB, 499.0 * MIB), "R 500 · W 499");
+    }
+
+    #[test]
+    fn file_names_and_folders() {
+        assert_eq!(file_name("C:\\a\\b.db"), "b.db");
+        assert_eq!(file_name("C:\\b.db"), "b.db");
+        assert_eq!(file_name("\\\\srv\\share\\f"), "f");
+        assert_eq!(file_name("History"), "History");
+        assert_eq!(folder("C:\\a\\b.db"), "C:\\a");
+        assert_eq!(folder("C:\\b.db"), "C:\\");
+        assert_eq!(folder("\\\\srv\\share\\f"), "\\\\srv\\share");
+        assert_eq!(folder("History"), "");
+    }
+
+    #[test]
+    fn files_header_with_count_and_files() {
+        assert_eq!(
+            files_header("Microsoft Edge", 14, Some(38)),
+            "Microsoft Edge ×14 · 38 files"
+        );
+        assert_eq!(files_header("System", 1, Some(1)), "System · 1 file");
+        assert_eq!(files_header("System", 1, None), "System");
     }
 
     #[test]

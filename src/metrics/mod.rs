@@ -11,6 +11,7 @@
 mod connectivity;
 mod cpu;
 mod disk;
+mod filetrace;
 mod gpu;
 mod memory;
 mod pdh;
@@ -28,8 +29,14 @@ use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
 
 use crate::win::Event;
 pub use disk::Disk;
+pub use filetrace::{FileUsage, Files};
+// Built directly only by the debug-only demo data.
+#[cfg(debug_assertions)]
+pub use filetrace::FileList;
 pub use memory::Memory;
-pub use process::{AppUsage, ProcessList, Processes, TopList};
+#[cfg(debug_assertions)]
+pub use process::ProcessList;
+pub use process::{AppUsage, Processes, TopList};
 pub use traffic::Traffic;
 
 /// Posted to the panel when a new snapshot is ready; fetch it with `Sampler::take_latest`.
@@ -57,6 +64,8 @@ pub struct MetricsSnapshot {
     pub online: Option<bool>,
     /// Top apps by CPU, memory and I/O; `Off` unless the detail tooltip is open.
     pub processes: Processes,
+    /// Top files of the Files flyout's app; `Off` unless that flyout is open.
+    pub files: Files,
 }
 
 struct Shared {
@@ -64,6 +73,8 @@ struct Shared {
     active: AtomicBool,
     /// The detail tooltip is open: rank processes too.
     detail: AtomicBool,
+    /// The app (lowercase image name) whose files to trace; `None` = no tracing.
+    files_target: Mutex<Option<String>>,
     stop: AtomicBool,
     /// Set on stop and on becoming active, to cut the current wait short.
     wake: Event,
@@ -83,6 +94,7 @@ impl Sampler {
             latest: Mutex::new(None),
             active: AtomicBool::new(false),
             detail: AtomicBool::new(false),
+            files_target: Mutex::new(None),
             stop: AtomicBool::new(false),
             wake: Event::new().ok()?,
         });
@@ -117,6 +129,19 @@ impl Sampler {
         }
     }
 
+    /// Starts tracing the files of app `key` (lowercase image name), switches
+    /// to another app, or stops with `None`. A change wakes the thread.
+    pub fn set_files_target(&self, key: Option<&str>) {
+        let Ok(mut target) = self.shared.files_target.lock() else {
+            return;
+        };
+        if target.as_deref() != key {
+            *target = key.map(str::to_owned);
+            drop(target);
+            self.shared.wake.set();
+        }
+    }
+
     pub fn take_latest(&self) -> Option<MetricsSnapshot> {
         self.shared.latest.lock().ok()?.take()
     }
@@ -128,6 +153,70 @@ impl Drop for Sampler {
         self.shared.wake.set();
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
+        }
+    }
+}
+
+/// Shown as "Measuring…" this long after tracing starts or switches app: the
+/// session delivers its first events after about 2 s.
+const FILES_WARMUP: Duration = Duration::from_secs(3);
+
+/// The file tracer's lifecycle on the metrics thread.
+#[derive(Default)]
+struct FileWatch {
+    tracer: Option<filetrace::FileTracer>,
+    /// The app being traced and since when.
+    key: Option<String>,
+    since: Option<Instant>,
+    /// `StartTraceW` was refused: not elevated. Elevation cannot change while
+    /// the process runs, so it is not retried.
+    denied: bool,
+    /// Another start failure; retried once the Files flyout closes.
+    failed: bool,
+}
+
+impl FileWatch {
+    fn sample(&mut self, key: Option<&str>, pids: &[u32]) -> Files {
+        let Some(key) = key else {
+            // Dropping the tracer stops the session.
+            self.tracer = None;
+            self.key = None;
+            self.failed = false;
+            return Files::Off;
+        };
+        if self.denied {
+            return Files::Denied;
+        }
+        if self.failed {
+            return Files::Unavailable;
+        }
+        let switched = self.key.as_deref() != Some(key);
+        if switched {
+            self.key = Some(key.to_owned());
+            self.since = Some(Instant::now());
+        }
+        let Some(tracer) = self.tracer.as_mut() else {
+            match filetrace::FileTracer::start(pids) {
+                Ok(t) => self.tracer = Some(t),
+                Err(filetrace::StartError::Denied) => {
+                    self.denied = true;
+                    return Files::Denied;
+                }
+                Err(filetrace::StartError::Failed) => {
+                    self.failed = true;
+                    return Files::Unavailable;
+                }
+            }
+            return Files::Measuring;
+        };
+        tracer.set_pids(pids, switched);
+        if switched {
+            return Files::Measuring;
+        }
+        let warming = self.since.is_some_and(|t| t.elapsed() < FILES_WARMUP);
+        match tracer.take() {
+            Some(list) if !(warming && list.top.is_empty()) => Files::Ready(list),
+            _ => Files::Measuring,
         }
     }
 }
@@ -148,6 +237,7 @@ fn run(shared: &Shared, panel: isize) {
     let mut traffic = traffic::TrafficSampler::new();
     let connectivity = connectivity::Connectivity::new();
     let mut processes = process::ProcSampler::open();
+    let mut files = FileWatch::default();
     let mut last = Instant::now();
     // The first sample comes after FAST_INTERVAL even when inactive, so the panel
     // does not show N/A for a whole slow period after startup.
@@ -178,6 +268,21 @@ fn run(shared: &Shared, panel: isize) {
         first = false;
         last = now;
 
+        let procs = match (detail, processes.as_mut()) {
+            (false, _) => Processes::Off,
+            (true, Some(p)) => p.sample(),
+            (true, None) => Processes::Unavailable,
+        };
+        // Files are traced only while the tooltip (and so the flyout) is open.
+        let target = detail
+            .then(|| shared.files_target.lock().ok().and_then(|t| t.clone()))
+            .flatten();
+        let pids = match (&target, processes.as_ref()) {
+            (Some(key), Some(p)) => p.pids_of(key),
+            _ => Vec::new(),
+        };
+        let files_state = files.sample(target.as_deref(), &pids);
+
         let snapshot = MetricsSnapshot {
             cpu: cpu.sample(),
             ram: memory::read(),
@@ -187,11 +292,8 @@ fn run(shared: &Shared, panel: isize) {
             disk: disk.as_mut().and_then(disk::DiskSampler::sample),
             traffic: traffic.sample(),
             online: connectivity.online(),
-            processes: match (detail, processes.as_mut()) {
-                (false, _) => Processes::Off,
-                (true, Some(p)) => p.sample(),
-                (true, None) => Processes::Unavailable,
-            },
+            processes: procs,
+            files: files_state,
         };
         if let Ok(mut latest) = shared.latest.lock() {
             *latest = Some(snapshot);

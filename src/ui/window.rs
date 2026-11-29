@@ -37,7 +37,7 @@ use super::state::{self, Ui};
 use super::theme;
 use super::tooltip;
 use super::tray::{self, WM_APP_TRAY};
-use super::view::PanelView;
+use super::view::{Files, PanelView};
 use crate::metrics::{Sampler, WM_APP_METRICS};
 use crate::net::{Lookup, WM_APP_NETINFO};
 
@@ -111,6 +111,7 @@ pub fn create() -> Result<HWND> {
         let close = close_button::create(instance, hwnd)?;
         let tip = tooltip::create(instance, hwnd)?;
         let fly = flyout::create(instance, hwnd)?;
+        let files = flyout::create(instance, hwnd)?;
 
         let dpi = GetDpiForWindow(hwnd);
         let theme = theme::system_theme();
@@ -139,6 +140,11 @@ pub fn create() -> Result<HWND> {
             row_since: None,
             flyout_last_inside: None,
             hot_row: None,
+            files,
+            files_app: None,
+            proc_since: None,
+            files_last_inside: None,
+            hot_proc: None,
             close_hovered: false,
             focused: false,
             sampler,
@@ -154,6 +160,7 @@ pub fn create() -> Result<HWND> {
         update_border(close);
         update_border(tip);
         update_border(fly);
+        update_border(files);
         tray::add(hwnd, IDI_APP);
 
         place_initial(hwnd);
@@ -186,11 +193,13 @@ fn demo_view() -> Option<PanelView> {
 
 /// Samples every second while the panel is focused or hovered, every ten
 /// seconds otherwise; ranks processes while the tooltip is open (the flyout
-/// can only open from it). Safe to call inside `state::with` (no window calls).
+/// can only open from it) and traces the Files flyout's app while it is open.
+/// Safe to call inside `state::with` (no window calls).
 fn update_sampling(ui: &Ui) {
     if let Some(sampler) = &ui.sampler {
         sampler.set_active(ui.focused || ui.hovered);
         sampler.set_detail(ui.tip_shown);
+        sampler.set_files_target(ui.files_app.as_ref().map(|(key, _)| key.as_str()));
     }
 }
 
@@ -212,6 +221,7 @@ fn on_metrics(hwnd: HWND) {
         v.traffic = snap.traffic;
         v.online = snap.online;
         v.processes = snap.processes;
+        v.files = snap.files;
         if reconnected {
             if let Some(net) = &ui.net {
                 net.refresh();
@@ -219,17 +229,24 @@ fn on_metrics(hwnd: HWND) {
         }
         let resized = (before.cpu_temp.is_some(), before.gpu_temp.is_some())
             != (v.cpu_temp.is_some(), v.gpu_temp.is_some());
+        let changed = before != *v;
         let flyout = ui.flyout_row.is_some().then_some(ui.flyout);
-        (before != *v).then_some((ui.tip, flyout, resized))
+        let files = ui.files_app.is_some().then_some(ui.files);
+        // The highlighted app row follows its app as the list re-sorts
+        // (a row under the cursor keeps its highlight).
+        if ui.proc_since.is_none() {
+            ui.hot_proc = hot_proc(ui, None);
+        }
+        changed.then_some((ui.tip, flyout, files, resized))
     });
-    if let Some(Some((tip, flyout, resized))) = changed {
+    if let Some(Some((tip, flyout, files, resized))) = changed {
         if resized {
             fit_to_content(hwnd);
         }
         invalidate(hwnd);
         invalidate(tip);
-        if let Some(flyout) = flyout {
-            invalidate(flyout);
+        for popup in [flyout, files].into_iter().flatten() {
+            invalidate(popup);
         }
     }
 }
@@ -272,7 +289,7 @@ pub fn round_corners(hwnd: HWND, small: bool) {
 pub fn update_border(hwnd: HWND) {
     let Some(color) = state::with(|ui| {
         let p = ui.theme.palette();
-        if hwnd == ui.tip || hwnd == ui.flyout {
+        if hwnd == ui.tip || hwnd == ui.flyout || hwnd == ui.files {
             p.tip_border
         } else if hwnd == ui.close {
             if ui.close_hovered {
@@ -410,22 +427,45 @@ fn on_hover(hwnd: HWND) {
     }
 }
 
-/// Forgets the flyout state (inside `state::with`); the caller hides it.
+/// Forgets the Files flyout state (inside `state::with`); the caller hides it
+/// and calls `update_sampling` to stop tracing.
+fn reset_files(ui: &mut Ui) {
+    ui.files_app = None;
+    ui.proc_since = None;
+    ui.files_last_inside = None;
+    ui.hot_proc = None;
+}
+
+/// Forgets the flyout state, Files flyout included (inside `state::with`);
+/// the caller hides both.
 fn reset_flyout(ui: &mut Ui) {
     ui.flyout_row = None;
     ui.row_since = None;
     ui.flyout_last_inside = None;
     ui.hot_row = None;
+    reset_files(ui);
+}
+
+/// The app row to highlight in the Disk flyout: the hovered one, else the row
+/// of the app the Files flyout shows.
+fn hot_proc(ui: &Ui, hovered: Option<usize>) -> Option<usize> {
+    if ui.flyout_row != Some(DetailRow::Disk) {
+        return None;
+    }
+    hovered.or_else(|| {
+        let (key, _) = ui.files_app.as_ref()?;
+        ui.view.io_list()?.top.iter().position(|a| &a.key == key)
+    })
 }
 
 fn end_hover(hwnd: HWND) {
-    let Some((close, tip, fly)) = state::with(|ui| {
+    let Some((close, tip, fly, files)) = state::with(|ui| {
         ui.hovered = false;
         ui.hover_since = None;
         ui.tip_shown = false;
         reset_flyout(ui);
         update_sampling(ui);
-        (ui.close, ui.tip, ui.flyout)
+        (ui.close, ui.tip, ui.flyout, ui.files)
     }) else {
         return;
     };
@@ -433,6 +473,7 @@ fn end_hover(hwnd: HWND) {
     unsafe {
         let _ = KillTimer(hwnd, HOVER_TIMER);
     }
+    flyout::hide(files);
     flyout::hide(fly);
     tooltip::hide(tip);
     close_button::hide(close);
@@ -444,11 +485,18 @@ fn end_hover(hwnd: HWND) {
 /// Where the cursor is relative to the strip and its open popups; `None` if
 /// a window rect or the cursor cannot be read (treated as still hovering).
 fn cursor_spot(hwnd: HWND) -> Option<HoverSpot> {
-    let (close, tip, fly, dpi) = state::with(|ui| {
+    let (close, tip, fly, files, proc_rows, dpi) = state::with(|ui| {
+        // App rows count only while the Disk flyout lists them.
+        let proc_rows = match ui.flyout_row {
+            Some(DetailRow::Disk) => ui.view.io_list().map_or(0, |l| l.top.len()),
+            _ => 0,
+        };
         (
             ui.close,
             ui.tip_shown.then_some(ui.tip),
             ui.flyout_row.is_some().then_some(ui.flyout),
+            ui.files_app.is_some().then_some(ui.files),
+            proc_rows,
             ui.dpi,
         )
     })?;
@@ -465,6 +513,8 @@ fn cursor_spot(hwnd: HWND) -> Option<HoverSpot> {
         close: rect_of(close)?,
         tip: tip.and_then(rect_of),
         flyout: fly.and_then(rect_of),
+        proc_rows,
+        files: files.and_then(rect_of),
     };
     Some(hover_spot(pt, &rects, dpi))
 }
@@ -477,6 +527,10 @@ struct HoverActions {
     show_flyout: Option<DetailRow>,
     hide_flyout: bool,
     repaint_tip: bool,
+    /// Open the Files flyout at this app row, or switch an open one.
+    show_files: Option<usize>,
+    hide_files: bool,
+    repaint_flyout: bool,
 }
 
 /// Polls the cursor every `HOVER_POLL_MS`: ends the hover once the cursor has
@@ -491,7 +545,7 @@ fn on_hover_timer(hwnd: HWND) {
         return;
     }
     let now = Instant::now();
-    let Some((a, tip, fly, dpi)) = state::with(|ui| {
+    let Some((a, tip, fly, files, dpi)) = state::with(|ui| {
         let mut a = HoverActions::default();
         if !ui.tip_shown
             && ui
@@ -510,7 +564,11 @@ fn on_hover_timer(hwnd: HWND) {
             }
             _ => ui.row_since = None,
         }
-        if matches!(spot, HoverSpot::Row(_) | HoverSpot::Flyout) {
+        // App rows and the Files flyout keep the Disk flyout open too.
+        if matches!(
+            spot,
+            HoverSpot::Row(_) | HoverSpot::Flyout | HoverSpot::ProcRow(_) | HoverSpot::Files
+        ) {
             ui.flyout_last_inside = Some(now);
         }
         // Resting on a row opens its flyout, or switches an open one to it
@@ -529,8 +587,13 @@ fn on_hover_timer(hwnd: HWND) {
                 .flyout_last_inside
                 .is_none_or(|t| now.duration_since(t) >= flyout::GRACE)
         {
+            let had_files = ui.files_app.is_some();
             reset_flyout(ui);
             a.hide_flyout = true;
+            if had_files {
+                a.hide_files = true;
+                update_sampling(ui);
+            }
         }
         let hot = match spot {
             HoverSpot::Row(row) => Some(row),
@@ -540,7 +603,8 @@ fn on_hover_timer(hwnd: HWND) {
             ui.hot_row = hot;
             a.repaint_tip = true;
         }
-        (a, ui.tip, ui.flyout, ui.dpi)
+        files_hover(ui, spot, now, &mut a);
+        (a, ui.tip, ui.flyout, ui.files, ui.dpi)
     }) else {
         return;
     };
@@ -550,11 +614,73 @@ fn on_hover_timer(hwnd: HWND) {
     if a.repaint_tip {
         invalidate(tip);
     }
+    if a.hide_files {
+        flyout::hide(files);
+    }
     if let Some(row) = a.show_flyout {
         flyout::show_beside(fly, tip, row, dpi);
     }
     if a.hide_flyout {
         flyout::hide(fly);
+    }
+    if a.repaint_flyout {
+        invalidate(fly);
+    }
+    if let Some(index) = a.show_files {
+        flyout::show_files_beside(files, fly, tip, index, dpi);
+    }
+}
+
+/// The Files flyout rules, one level below the detail rows (inside
+/// `state::with`, after the flyout rules): resting `flyout::DELAY` on an app
+/// row of the Disk flyout opens it for that app, or switches it to another
+/// app; it closes `flyout::GRACE` after the cursor left the app rows and the
+/// Files flyout, or at once when the Disk flyout closes or changes row.
+fn files_hover(ui: &mut Ui, spot: HoverSpot, now: Instant, a: &mut HoverActions) {
+    let disk_open = ui.flyout_row == Some(DetailRow::Disk);
+    match spot {
+        HoverSpot::ProcRow(i) if disk_open => {
+            if ui.proc_since.is_none_or(|(j, _)| j != i) {
+                ui.proc_since = Some((i, now));
+            }
+        }
+        _ => ui.proc_since = None,
+    }
+    if matches!(spot, HoverSpot::ProcRow(_) | HoverSpot::Files) {
+        ui.files_last_inside = Some(now);
+    }
+    let due = ui
+        .proc_since
+        .filter(|&(_, t)| disk_open && now.duration_since(t) >= flyout::DELAY)
+        .and_then(|(i, _)| Some((ui.view.io_list()?.top.get(i)?.key.clone(), i)))
+        .filter(|(key, _)| ui.files_app.as_ref().is_none_or(|(k, _)| k != key));
+    if let Some((key, i)) = due {
+        ui.files_app = Some((key, i));
+        // The last app's files must not show under the new app's name (demo
+        // data has no sampler to refill it, so it stays).
+        if ui.sampler.is_some() {
+            ui.view.files = Files::Measuring;
+        }
+        a.show_files = Some(i);
+        update_sampling(ui);
+    } else if ui.files_app.is_some()
+        && (!disk_open
+            || ui
+                .files_last_inside
+                .is_none_or(|t| now.duration_since(t) >= flyout::GRACE))
+    {
+        reset_files(ui);
+        a.hide_files = true;
+        update_sampling(ui);
+    }
+    let hovered = match spot {
+        HoverSpot::ProcRow(i) => Some(i),
+        _ => None,
+    };
+    let hot = hot_proc(ui, hovered);
+    if hot != ui.hot_proc {
+        ui.hot_proc = hot;
+        a.repaint_flyout = true;
     }
 }
 
@@ -630,7 +756,7 @@ fn set_visible(hwnd: HWND, visible: bool) {
 fn show_menu(hwnd: HWND, pt: POINT) {
     // The popups would cover the menu; the tooltip comes back after a fresh
     // hover delay.
-    let Some((menu_state, tip, fly)) = state::with(|ui| {
+    let Some((menu_state, tip, fly, files)) = state::with(|ui| {
         ui.hover_since = None;
         ui.tip_shown = false;
         reset_flyout(ui);
@@ -640,10 +766,11 @@ fn show_menu(hwnd: HWND, pt: POINT) {
             opacity: ui.opacity,
             can_refresh_ip: ui.net.is_some(),
         };
-        (menu_state, ui.tip, ui.flyout)
+        (menu_state, ui.tip, ui.flyout, ui.files)
     }) else {
         return;
     };
+    flyout::hide(files);
     flyout::hide(fly);
     tooltip::hide(tip);
     let command = menu::show(hwnd, pt, &menu_state);
@@ -670,33 +797,37 @@ fn show_menu(hwnd: HWND, pt: POINT) {
 
 fn on_theme_change(hwnd: HWND) {
     let theme = theme::system_theme();
-    let Some((close, tip, fly)) = state::with(|ui| {
+    let Some((close, tip, fly, files)) = state::with(|ui| {
         ui.theme = theme;
-        (ui.close, ui.tip, ui.flyout)
+        (ui.close, ui.tip, ui.flyout, ui.files)
     }) else {
         return;
     };
     theme::apply_menu_theme(theme);
-    for w in [hwnd, close, tip, fly] {
+    for w in [hwnd, close, tip, fly, files] {
         update_border(w);
         invalidate(w);
     }
 }
 
-/// Keeps the close button, an open tooltip and an open flyout next to the
-/// strip after it moved or changed size.
+/// Keeps the close button, an open tooltip, flyout and Files flyout next to
+/// the strip after it moved or changed size.
 fn follow_strip(hwnd: HWND) {
-    let Some((hovered, tip_shown, flyout_row, close, tip, fly, dpi)) = state::with(|ui| {
-        (
-            ui.hovered,
-            ui.tip_shown,
-            ui.flyout_row,
-            ui.close,
-            ui.tip,
-            ui.flyout,
-            ui.dpi,
-        )
-    }) else {
+    let Some((hovered, tip_shown, flyout_row, files_at, close, tip, fly, files, dpi)) =
+        state::with(|ui| {
+            (
+                ui.hovered,
+                ui.tip_shown,
+                ui.flyout_row,
+                ui.files_app.as_ref().map(|(_, i)| *i),
+                ui.close,
+                ui.tip,
+                ui.flyout,
+                ui.files,
+                ui.dpi,
+            )
+        })
+    else {
         return;
     };
     if hovered {
@@ -706,6 +837,9 @@ fn follow_strip(hwnd: HWND) {
         tooltip::show_near(tip, hwnd, dpi);
         if let Some(row) = flyout_row {
             flyout::show_beside(fly, tip, row, dpi);
+            if let Some(index) = files_at {
+                flyout::show_files_beside(files, fly, tip, index, dpi);
+            }
         }
     }
 }

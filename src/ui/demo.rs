@@ -7,8 +7,10 @@
 
 use super::theme::Theme;
 use super::view::{
-    AppUsage, Disk, Memory, NetView, PanelView, ProcessList, Processes, TopList, Traffic,
+    AppUsage, Disk, FileUsage, Files, Memory, NetView, PanelView, Processes, TopList, Traffic,
 };
+// Only the demo builds these lists itself; the UI reads them through `view`.
+use crate::metrics::{FileList, ProcessList};
 
 const GIB: u64 = 1 << 30;
 const KIB: f64 = 1024.0;
@@ -30,6 +32,7 @@ fn top_list(apps: &[(&str, u32, f64)], others: f64, unit: f64) -> TopList {
             .iter()
             .map(|&(name, count, value)| AppUsage {
                 name: name.into(),
+                key: name.to_lowercase(),
                 count,
                 value: value * unit,
                 split: None,
@@ -46,6 +49,7 @@ fn io_list(apps: &[(&str, u32, f64, f64)], others: f64) -> TopList {
             .iter()
             .map(|&(name, count, read, write)| AppUsage {
                 name: name.into(),
+                key: name.to_lowercase(),
                 count,
                 value: (read + write) * MIB,
                 split: Some((read * MIB, write * MIB)),
@@ -53,6 +57,23 @@ fn io_list(apps: &[(&str, u32, f64, f64)], others: f64) -> TopList {
             .collect(),
         others: others * MIB,
     }
+}
+
+/// Files flyout data from `(path, read, write)` in MiB/s (design "Disk files
+/// details"); the same list whichever app is hovered.
+fn file_list(files: &[(&str, f64, f64)], others: f64, count: u32) -> Files {
+    Files::Ready(FileList {
+        top: files
+            .iter()
+            .map(|&(path, read, write)| FileUsage {
+                path: path.into(),
+                read: read * MIB,
+                write: write * MIB,
+            })
+            .collect(),
+        others: others * MIB,
+        files: count,
+    })
 }
 
 /// Flyout data: top apps by CPU (%), by memory (MiB) and by I/O.
@@ -135,6 +156,7 @@ pub fn view() -> Option<PanelView> {
                 ),
                 231,
             ),
+            files: Files::Denied,
         },
         "offline" => PanelView {
             cpu: Some(7.0),
@@ -170,6 +192,7 @@ pub fn view() -> Option<PanelView> {
                 io_list(&[], 0.0),
                 188,
             ),
+            files: file_list(&[], 0.0, 0),
         },
         _ => PanelView {
             cpu: Some(42.0),
@@ -220,6 +243,37 @@ pub fn view() -> Option<PanelView> {
                     0.1,
                 ),
                 214,
+            ),
+            files: file_list(
+                &[
+                    (
+                        "C:\\Users\\home\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Cache\\Cache_Data\\data_3",
+                        0.7,
+                        0.0,
+                    ),
+                    (
+                        "C:\\Users\\home\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\History",
+                        0.4,
+                        0.0,
+                    ),
+                    (
+                        "C:\\Users\\home\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Cache\\Cache_Data\\index",
+                        0.3,
+                        0.0,
+                    ),
+                    (
+                        "C:\\Users\\home\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Favicons",
+                        0.1,
+                        0.0,
+                    ),
+                    (
+                        "C:\\Users\\home\\AppData\\Local\\Microsoft\\Edge\\User Data\\Default\\Network\\Cookies-journal",
+                        0.0,
+                        0.1,
+                    ),
+                ],
+                0.1,
+                38,
             ),
         },
     })

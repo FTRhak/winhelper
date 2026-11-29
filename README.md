@@ -20,3 +20,13 @@ Nothing else is sent; the request carries only the generic user agent
 `WinHelper/0.1`. The LAN IP, internet status and transfer speeds are read
 locally and never leave the machine.
 A setting to turn the lookup off is planned (milestone M4).
+
+## Files an app reads and writes
+
+In the detail tooltip, rest on **Disk**, then on an app: a panel lists the files
+that app reads and writes the most. Windows keeps no per-file counters, so
+WinHelper traces file I/O with a kernel event trace (ETW) while that panel is
+open, and stops when it closes. Starting such a trace needs administrator
+rights (or membership in the *Performance Log Users* group), so the panel says
+"Needs administrator rights" unless WinHelper runs as administrator. File paths
+stay on the machine: they are never stored, logged or sent anywhere.

@@ -13,7 +13,8 @@ Snapshot: M0 + minimalist strip + detail tooltip (design "WinHelper · Minimal")
 sampling (CPU / RAM / GPU / disk, CPU / GPU temperature, throughput, internet status) + network lookup (public IP, geo,
 LAN IP; 1 s after startup, on reconnect and "Refresh IP now") + details flyout (top 5 apps by
 CPU, memory or I/O, [plans/cpu-details.md](plans/cpu-details.md), [plans/ram-details.md](plans/ram-details.md),
-[plans/disk-details.md](plans/disk-details.md))
+[plans/disk-details.md](plans/disk-details.md)) + Files flyout (top 5 files of a Disk-flyout app, ETW, admin;
+[plans/disk-files-details.md](plans/disk-files-details.md))
 done, ~7.1 k lines of Rust in `src/`,
 `src/ui/`, `src/metrics/` and `src/net/`. `config.rs` does not exist yet.
 
@@ -72,8 +73,9 @@ done, ~7.1 k lines of Rust in `src/`,
 | [src/main.rs](../src/main.rs) | 17 | Entry, `windows_subsystem`, error box on failure | – | – |
 | [src/app.rs](../src/app.rs) | 21 | `run()`: single instance → `window::create` → message loop | – | – |
 | [src/win.rs](../src/win.rs) | 102 | `OwnedHandle` (Send + Sync; `new`, `get`), `Event` (auto-reset, `set` / `wait`), `SingleInstance`, `error_box` | yes | – |
-| [src/metrics/mod.rs](../src/metrics/mod.rs) | 247 | `Sampler` thread handle (`set_active`, `set_detail`), `MetricsSnapshot`, `WM_APP_METRICS`, intervals, `run` loop, `remaining` | yes | yes (+ ignored live test) |
-| [src/metrics/process.rs](../src/metrics/process.rs) | 1006 | `Processes` / `ProcessList` / `TopList` / `AppUsage` (re-exported by `ui::view`), `ProcSampler` (`NtQuerySystemInformation` via `GetProcAddress`, `baseline`, `sample`, `reset`), `RawEntry` layout + `parse`, `Counters`, `group_rank`, `rank` (CPU), `rank_memory`, `rank_io`, display names (`file_description`, `KNOWN`, `fallback_name`) | yes | yes (+ ignored live test) |
+| [src/metrics/mod.rs](../src/metrics/mod.rs) | 350 | `Sampler` thread handle (`set_active`, `set_detail`, `set_files_target`), `MetricsSnapshot` (incl. `files`), `WM_APP_METRICS`, intervals, `FileWatch` (tracer lifecycle, `FILES_WARMUP` 3 s, denied / failed caching), `run` loop, `remaining` | yes | yes (+ ignored live test) |
+| [src/metrics/filetrace.rs](../src/metrics/filetrace.rs) | 858 | `Files` / `FileList` / `FileUsage`, `FileTracer` (`start` → `StartError::{Denied, Failed}`, `set_pids`, `take`, `Drop` stops the session), Kernel-File ETW session + `on_event` callback, `decode_io` / `decode_create` (v1 layouts), `DriveMap` + `nt_to_dos`, `clean_handle_path`, `rank_files`, handle-table naming (`find_handles`, `resolve_paths`, `handle_path`) | yes | yes (+ ignored elevated live test) |
+| [src/metrics/process.rs](../src/metrics/process.rs) | 1042 | `Processes` / `ProcessList` / `TopList` / `AppUsage` (with `key`; re-exported by `ui::view`), `ProcSampler` (`NtQuerySystemInformation` via `GetProcAddress`, `baseline`, `sample`, `reset`, `pids_of`), `RawEntry` layout + `parse`, `Counters`, `group_rank`, `rank` (CPU), `rank_memory`, `rank_io`, display names (`file_description`, `KNOWN`, `fallback_name`) | yes | yes (+ ignored live test) |
 | [src/metrics/pdh.rs](../src/metrics/pdh.rs) | 117 | PDH `Query` RAII (`open`, `add` English path, `collect`), `Counter`, `value`, `array` | yes | – |
 | [src/metrics/cpu.rs](../src/metrics/cpu.rs) | 86 | `CpuTimes`, `usage` delta math, `CpuSampler` (`GetSystemTimes`) | yes | yes |
 | [src/metrics/memory.rs](../src/metrics/memory.rs) | 48 | `Memory` (re-exported by `ui::view`), `read` (`GlobalMemoryStatusEx`) | yes | yes |
@@ -87,24 +89,24 @@ done, ~7.1 k lines of Rust in `src/`,
 | [src/net/geo.rs](../src/net/geo.rs) | 183 | `Geo`, `PROVIDERS` chain (ipwho.is → ipinfo.io → ipify), JSON / text parsing | – | yes |
 | [src/net/local.rs](../src/net/local.rs) | 161 | `lan_ip` via `GetAdaptersAddresses`, `choose` best adapter | yes | yes |
 | [src/ui/mod.rs](../src/ui/mod.rs) | 58 | Module decls, `BASE_DPI`, `scale(px, dpi)` | – | yes |
-| [src/ui/window.rs](../src/ui/window.rs) | 855 | Strip class, `create`, message loop, `wnd_proc`, metrics + netinfo apply (reconnect → IP refresh, resize when a temperature sensor appears / disappears), sampling rate + detail, hover / tooltip / flyout timing (`cursor_spot`, `HoverActions`), `post_context_menu`, `follow_strip`, opacity, topmost, visibility, menu dispatch, theme change, DPI | yes | – |
+| [src/ui/window.rs](../src/ui/window.rs) | 989 | Strip class, `create`, message loop, `wnd_proc`, metrics + netinfo apply (reconnect → IP refresh, resize when a temperature sensor appears / disappears), sampling rate + detail + files target, hover / tooltip / flyout / Files flyout timing (`cursor_spot`, `HoverActions`, `files_hover`, `hot_proc`, `reset_files`), `post_context_menu`, `follow_strip`, opacity, topmost, visibility, menu dispatch, theme change, DPI | yes | – |
 | [src/ui/close_button.rs](../src/ui/close_button.rs) | 174 | Close button: owned popup window with its own wndproc | yes | – |
 | [src/ui/tooltip.rs](../src/ui/tooltip.rs) | 142 | Detail tooltip: owned no-activate popup (hit-testable, stays open while hovered, right-click → menu), `DELAY`, `show_near`, `hide`, own wndproc | yes | – |
-| [src/ui/flyout.rs](../src/ui/flyout.rs) | 169 | Details flyout (CPU / RAM / Disk): owned no-activate popup beside the tooltip, lined up with its row and sized for it (`size(row, dpi)`), `DELAY`, `GRACE`, `show_beside`, `hide`, own wndproc | yes | – |
-| [src/ui/state.rs](../src/ui/state.rs) | 78 | Thread-local `Ui` state, `init` / `clear` / `with` | – | – |
-| [src/ui/view.rs](../src/ui/view.rs) | 518 | `PanelView`, `Status`, `NetView` + `update`, re-exports `Memory` / `Traffic` / `Disk` / `Processes` / `ProcessList` / `TopList` / `AppUsage`, formatting | – | yes |
-| [src/ui/layout.rs](../src/ui/layout.rs) | 587 | Strip / close / tooltip / flyout geometry constants (`FLY_WIDTH` 248, `FLY_WIDTH_WIDE` 300), `DetailRow` (`Cpu` / `Ram` / `Disk`) / `DETAIL_ROWS`, `strip_width`, `bar_fill`, `close_button_origin`, `tip_origin`, `flyout_origin`, `flyout_top_offset`, `flyout_width`, `detail_row_rect`, `in_hover_zone`, `HoverRects` / `HoverSpot` / `hover_spot` | – | yes |
+| [src/ui/flyout.rs](../src/ui/flyout.rs) | 236 | Details flyout (CPU / RAM / Disk) and Files flyout: two owned no-activate popups of one class; `show_beside` (lined up with the tooltip row, sized per row), `show_files_beside` (beside the Disk flyout, lined up with an app row), `DELAY`, `GRACE`, `hide`, own wndproc (paint dispatch by `hwnd == ui.files`) | yes | – |
+| [src/ui/state.rs](../src/ui/state.rs) | 91 | Thread-local `Ui` state, `init` / `clear` / `with` | – | – |
+| [src/ui/view.rs](../src/ui/view.rs) | 587 | `PanelView` (+ `files`, `io_list()`), `Status`, `NetView` + `update`, re-exports `Memory` / `Traffic` / `Disk` / `Processes` / `TopList` / `AppUsage` / `Files` / `FileUsage`, formatting | – | yes |
+| [src/ui/layout.rs](../src/ui/layout.rs) | 767 | Strip / close / tooltip / flyout / Files flyout geometry constants (`FLY_WIDTH` 248, `FLY_WIDTH_WIDE` 300, `FILES_*`), `DetailRow` (`Cpu` / `Ram` / `Disk`) / `DETAIL_ROWS`, `strip_width`, `bar_fill`, `close_button_origin`, `tip_origin`, `flyout_origin`, `flyout_top_offset`, `flyout_width`, `proc_row_top`, `proc_row_rect`, `files_top_offset`, `files_origin`, `detail_row_rect`, `in_hover_zone`, `HoverRects` / `HoverSpot` / `hover_spot` | – | yes |
 | [src/ui/theme/mod.rs](../src/ui/theme/mod.rs) | 303 | `Theme`, `Palette`, `DARK` / `LIGHT`, `Load`, `Heat`, `system_theme`, `apply_menu_theme` | yes | yes |
-| [src/ui/paint.rs](../src/ui/paint.rs) | 891 | `glyph` code points, `Fonts`, `StripPaint`, `TipPaint`, `FlyoutKind`, `FlyoutPaint`, `close_button` painter | – | – |
+| [src/ui/paint.rs](../src/ui/paint.rs) | 1090 | `glyph` code points, `Fonts`, `StripPaint`, `TipPaint`, `FlyoutKind`, `FlyoutPaint` (+ `hot_proc`), `FilesPaint`, `row_highlight`, `share_bar`, `close_button` painter | – | – |
 | [src/ui/gdi.rs](../src/ui/gdi.rs) | 209 | `PaintGuard`, `BackBuffer`, `Font`, `fill`, `frame`, `round_rect`, `text`, `text_width` | yes | – |
 | [src/ui/menu.rs](../src/ui/menu.rs) | 183 | Popup menu build / show, `MenuState`, `Command`, `OPACITY_LEVELS` | yes | yes |
 | [src/ui/tray.rs](../src/ui/tray.rs) | 66 | `add`, `remove`, `taskbar_created_message`, `WM_APP_TRAY` | yes | – |
-| [src/ui/demo.rs](../src/ui/demo.rs) | 226 | Debug-only `view()` (incl. flyout apps per state) and `theme_override()` | – | – |
+| [src/ui/demo.rs](../src/ui/demo.rs) | 280 | Debug-only `view()` (incl. flyout apps and Files states per state) and `theme_override()` | – | – |
 | [build.rs](../build.rs) | 19 | `embed-resource` compile of `res/winhelper.rc` with version macros | – | – |
 
 Other: [docs/PLAN.md](PLAN.md) (design, milestones §8, manual tests §9),
 [docs/plans/](plans/) (feature specs: [cpu-details.md](plans/cpu-details.md), built except P6 real icons;
-[ram-details.md](plans/ram-details.md), built; [disk-details.md](plans/disk-details.md), built),
+[ram-details.md](plans/ram-details.md), built; [disk-details.md](plans/disk-details.md), built; [disk-files-details.md](plans/disk-files-details.md), built),
 [.github/workflows/ci.yml](../.github/workflows/ci.yml) (fmt, clippy `--all-targets -D warnings`,
 test, release build), `design/` (Brilliant files; `.brilliant/` is tool metadata, ignore it).
 The implemented design is the canvas board **"WinHelper · Minimal"**; the older
@@ -222,6 +224,9 @@ struct Ui { panel: HWND, close: HWND, tip: HWND, dpi: u32, theme: Theme, fonts: 
             flyout: HWND, flyout_row: Option<DetailRow>,
             row_since: Option<(DetailRow, Instant)>, flyout_last_inside: Option<Instant>,
             hot_row: Option<DetailRow>,
+            files: HWND, files_app: Option<(String /* app key */, usize /* row opened at */)>,
+            proc_since: Option<(usize, Instant)>, files_last_inside: Option<Instant>,
+            hot_proc: Option<usize>,
             close_hovered: bool, focused: bool, sampler: Option<Sampler>, net: Option<Lookup>,
             topmost: bool, opacity: u8 }
 fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R>
@@ -233,18 +238,24 @@ fn with<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R>
 ### Hover, tooltip and flyout flow ([ui/window.rs](../src/ui/window.rs))
 `WM_NCMOUSEMOVE` → `on_hover` (sets `hovered`, `hover_since`, shows the close button,
 starts `HOVER_TIMER`) → `on_hover_timer` every 100 ms: `cursor_spot` builds `HoverRects`
-(strip, close, the tooltip / flyout only while shown) and asks `layout::hover_spot` →
-`Outside` / `Strip` / `Tip` / `Row(DetailRow::Cpu | Ram | Disk)` / `Flyout` (strip ↔ tooltip gap = `Tip`,
-tooltip ↔ flyout gap = `Flyout`). `Outside` → `end_hover` (hides flyout, tooltip and close,
+(strip, close, the tooltip / flyout / Files flyout only while shown, `proc_rows` = rows of the
+Disk flyout's list) and asks `layout::hover_spot` →
+`Outside` / `Strip` / `Tip` / `Row(DetailRow::Cpu | Ram | Disk)` / `Flyout` / `ProcRow(i)` / `Files`
+(strip ↔ tooltip gap = `Tip`, tooltip ↔ flyout gap = `Flyout`, flyout ↔ Files flyout gap = `Files`). `Outside` → `end_hover` (hides flyout, tooltip and close,
 resets the flyout state). Else, once `hover_since` is `tooltip::DELAY` (400 ms) old →
 `tooltip::show_near` (+ `set_detail(true)` via `update_sampling`). `Row(r)` for `flyout::DELAY`
 (300 ms) with `flyout_row != Some(r)` → `flyout_row = r`, `flyout::show_beside(row)` (opens, or
 switches an open flyout without hiding it); outside every `Row` and `Flyout` for `flyout::GRACE`
 (200 ms) → `flyout::hide`. `hot_row` (hovered row, else the flyout's row) repaints the
-tooltip's highlight. `show_menu`
-hides both popups and clears `hover_since` (so the timer cannot reopen them during
+tooltip's highlight. One level down (`files_hover`, Disk flyout only): `ProcRow(i)` for
+`flyout::DELAY` with another app than `files_app` → `files_app = (key, i)`,
+`set_files_target(key)` via `update_sampling`, `flyout::show_files_beside(i)`; `ProcRow` / `Files`
+also keep the Disk flyout open; outside them for `GRACE`, or when the Disk flyout closes /
+changes row → hide + stop tracing. `hot_proc` (hovered app row, else the row of `files_app`'s
+app) repaints the Disk flyout's highlight. `show_menu`
+hides all popups and clears `hover_since` (so the timer cannot reopen them during
 `TrackPopupMenu`), then restarts the delay. `WM_MOVE` / `WM_DPICHANGED` → `follow_strip`
-repositions the close button, an open tooltip and an open flyout.
+repositions the close button, an open tooltip, flyout and Files flyout.
 
 ### Theme ([ui/theme/mod.rs](../src/ui/theme/mod.rs))
 - `hex(0xRRGGBB) -> COLORREF` (byte-swaps to `0x00BBGGRR`).
@@ -343,7 +354,7 @@ Tooltip and flyout `wnd_proc`: `WM_MOUSEACTIVATE` → `MA_NOACTIVATE`, `WM_CONTE
 | Module | Covers |
 |---|---|
 | ui/mod.rs | `scale`: identity, 125/150/200 %, rounding, zero DPI |
-| ui/view.rs | percent rounding/clamping (both forms), temperature forms, disk rates in a shared unit, GiB formatting, `rate_parts` units / rounding / slot width / NaN / negative, `Status` fallback order, `footer_text`, flyout texts (`process_percent` clamp / NaN, `count_text`, `running_text`, `memory_size_text` unit boundaries / width, `memory_share`, `io_split_text` in the total's unit / NaN / widest, `io_share`), `NetView::update` (success → failure → success incl. `updated`, IP-only answer keeps / drops location) |
+| ui/view.rs | percent rounding/clamping (both forms), temperature forms, disk rates in a shared unit, GiB formatting, `rate_parts` units / rounding / slot width / NaN / negative, `Status` fallback order, `footer_text`, flyout texts (`process_percent` clamp / NaN, `count_text`, `running_text`, `memory_size_text` unit boundaries / width, `memory_share`, `io_split_text` in the total's unit / NaN / widest, `io_share`, `file_name` / `folder`, `files_header`), `NetView::update` (success → failure → success incl. `updated`, IP-only answer keeps / drops location) |
 | net/geo.rs | ipwho.is / ipinfo / ipify parsing: full replies, `success:false`, missing / blank fields, invalid IP, bad country code, non-JSON |
 | net/local.rs | `choose`: gateway first, then metric; skips down / loopback / APIPA; empty → `None` |
 | net/mod.rs | `live::looks_up_real_network` is `#[ignore]` (hits the real providers) |
@@ -355,8 +366,9 @@ Tooltip and flyout `wnd_proc`: `WM_MOUSEACTIVATE` → `MA_NOACTIVATE`, `WM_CONTE
 | metrics/thermal.rs | `celsius` units / junk; `Zones`: constant placeholder ignored until it moves, jitter < 0.05 °C, hottest live zone |
 | metrics/traffic.rs | `rate`: sums matching LUIDs, skips new / reset interfaces, needs elapsed time; `counts` filter |
 | metrics/connectivity.rs | `classify`: connectivity levels → online / offline / unknown |
-| metrics/process.rs | `RawEntry` offsets (incl. private working set and read / write transfer counts, size 248); `parse` of a synthetic two-record buffer, name outside the buffer ignored; `rank_memory`: grouping, counts, Idle excluded, order + name tie-break, others, empty; `rank`: Idle in the denominator, grouping by image ignoring case, new / reused-PID / backwards processes add nothing, top-n order + name tie-break + others, no elapsed time → `None`; `rank_io`: rates over the window with the read / write split, grouping, new / reused / backwards processes add nothing, idle apps dropped (also with room left), others, zero / negative / NaN seconds → `None`; `fallback_name` (".exe" strip, `KNOWN`); `live::lists_top_apps` is `#[ignore]` |
-| ui/layout.rs | strip width 452 / 478 / 504 by temperature slots, tooltip row tops / height 356, flyout tops / height 254, `bar_fill`, close button flip + centering, tooltip below / above / clamped, flyout offsets 24 / 55 / 117 and widths 248 / 300, flyout right / flipped left (also wide) / clamped / vertical clamp, `detail_row_rect` CPU / RAM / Disk at 100 / 150 %, `hover_spot` zones (CPU / RAM rows and their boundary, Disk row edges, GPU row stays `Tip`) + both bridges (also at the RAM flyout position) + tooltip above the strip + hidden popups, hover bridge |
+| metrics/process.rs | `RawEntry` offsets (incl. private working set and read / write transfer counts, size 248); `parse` of a synthetic two-record buffer, name outside the buffer ignored; `rank_memory`: grouping, counts, Idle excluded, order + name tie-break, others, empty; `rank`: Idle in the denominator, grouping by image ignoring case, new / reused-PID / backwards processes add nothing, top-n order + name tie-break + others, no elapsed time → `None`; `rank_io`: rates over the window with the read / write split, grouping, new / reused / backwards processes add nothing, idle apps dropped (also with room left), others, zero / negative / NaN seconds → `None`; `pids_of`; `fallback_name` (".exe" strip, `KNOWN`); `live::lists_top_apps` is `#[ignore]` |
+| metrics/filetrace.rs | `decode_io` / `decode_create` on synthetic v1 records (short record, missing NUL, empty name); `nt_to_dos` (volume, volume 3 ≠ 30, bare volume, `Mup`); `clean_handle_path`; `rank_files` (merge by path ignoring case, unnamed + overflow → others, zero-byte files out of `top`, `files` count, ties by path, empty, `secs ≤ 0` / NaN → `None`); `live::traces_own_file_io` is `#[ignore]` (elevated) |
+| ui/layout.rs | Files flyout tops / height 329 / offset 143 vs design, `proc_row_rect`, `files_origin` (same side, flipped flyout, other side, clamp, vertical clamp), `hover_spot` app rows (+ boundary, rows only with a list) / Files flyout + bridge / no bridge across the tooltip; strip width 452 / 478 / 504 by temperature slots, tooltip row tops / height 356, flyout tops / height 254, `bar_fill`, close button flip + centering, tooltip below / above / clamped, flyout offsets 24 / 55 / 117 and widths 248 / 300, flyout right / flipped left (also wide) / clamped / vertical clamp, `detail_row_rect` CPU / RAM / Disk at 100 / 150 %, `hover_spot` zones (CPU / RAM rows and their boundary, Disk row edges, GPU row stays `Tip`) + both bridges (also at the RAM flyout position) + tooltip above the strip + hidden popups, hover bridge |
 | ui/theme/mod.rs | `hex` packing, `Load` thresholds, value text color per load, `Heat` thresholds + colors |
 | ui/menu.rs | command id → `Command` mapping |
 
