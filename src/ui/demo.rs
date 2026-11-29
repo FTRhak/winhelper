@@ -42,19 +42,22 @@ fn top_list(apps: &[(&str, u32, f64)], others: f64, unit: f64) -> TopList {
     }
 }
 
-/// An I/O flyout list from `(name, processes, read, write)` in MiB/s.
+/// An I/O flyout list from `(name, processes, read, write)` in MiB/s, ordered
+/// by name like the real one.
 fn io_list(apps: &[(&str, u32, f64, f64)], others: f64) -> TopList {
+    let mut top: Vec<AppUsage> = apps
+        .iter()
+        .map(|&(name, count, read, write)| AppUsage {
+            name: name.into(),
+            key: name.to_lowercase(),
+            count,
+            value: (read + write) * MIB,
+            split: Some((read * MIB, write * MIB)),
+        })
+        .collect();
+    top.sort_by(|a, b| a.key.cmp(&b.key));
     TopList {
-        top: apps
-            .iter()
-            .map(|&(name, count, read, write)| AppUsage {
-                name: name.into(),
-                key: name.to_lowercase(),
-                count,
-                value: (read + write) * MIB,
-                split: Some((read * MIB, write * MIB)),
-            })
-            .collect(),
+        top,
         others: others * MIB,
     }
 }

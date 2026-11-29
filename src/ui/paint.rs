@@ -317,11 +317,18 @@ impl StripPaint<'_> {
 /// Hover highlight of a row whose content is at `(left, top, width, height)`
 /// (design px): drawn behind the row, so the content keeps its place.
 fn row_highlight(dc: HDC, px: &Px, p: &Palette, left: i32, top: i32, width: i32, height: i32) {
+    row_highlight_y(dc, px, p, (left, top, width, height), ROW_HOT_Y);
+}
+
+/// `row_highlight` with a vertical margin of `hot_y` (96-DPI px) around
+/// `(left, top, width, height)`.
+fn row_highlight_y(dc: HDC, px: &Px, p: &Palette, rect: (i32, i32, i32, i32), hot_y: i32) {
+    let (left, top, width, height) = rect;
     let outer = px.rect(
         left - ROW_HOT_X,
-        top - ROW_HOT_Y,
+        top - hot_y,
         width + 2 * ROW_HOT_X,
-        height + 2 * ROW_HOT_Y,
+        height + 2 * hot_y,
     );
     let border = px.v(1).max(1);
     let radius = px.v(ROW_HOT_RADIUS);
@@ -677,7 +684,7 @@ impl FlyoutKind {
             DetailRow::Cpu => FlyoutKind {
                 width,
                 by: "CPU",
-                footer: "Grouped by app · updates every 1 s",
+                footer: "Grouped by app · updates every 3 s",
                 widest_value: "100.0 %",
                 widest_split: None,
                 colored: true,
@@ -685,7 +692,7 @@ impl FlyoutKind {
             DetailRow::Ram => FlyoutKind {
                 width,
                 by: "memory",
-                footer: "Private working set · updates every 1 s",
+                footer: "Private working set · updates every 3 s",
                 widest_value: "00.00 GB",
                 widest_split: None,
                 colored: true,
@@ -693,7 +700,7 @@ impl FlyoutKind {
             DetailRow::Disk => FlyoutKind {
                 width,
                 by: "disk I/O",
-                footer: "Read + write per process · updates every 1 s",
+                footer: "Top 20 by read + write, by name · every 3 s",
                 widest_value: "999 KB/s",
                 widest_split: Some("R 999 · W 999"),
                 colored: false,
@@ -780,10 +787,13 @@ impl FlyoutPaint<'_> {
         match list {
             Some(list) if !idle => {
                 if let Some(i) = self.hot_proc.filter(|&i| i < list.top.len()) {
-                    row_highlight(dc, &px, p, FLY_PAD_X, proc_row_top(i), inner, FLY_ITEM_H);
+                    let top = proc_row_top(self.row, i);
+                    let hot_y = proc_row_hot_y(self.row);
+                    row_highlight_y(dc, &px, p, (FLY_PAD_X, top, inner, FLY_ITEM_H), hot_y);
                 }
-                for (i, app) in list.top.iter().enumerate() {
-                    let top = FLY_LIST + i as i32 * FLY_ITEM_STEP;
+                let rows = flyout_rows(self.row) as usize;
+                for (i, app) in list.top.iter().take(rows).enumerate() {
+                    let top = proc_row_top(self.row, i);
                     self.row(dc, &px, top, app, &kind, io_total);
                 }
             }
@@ -793,17 +803,19 @@ impl FlyoutPaint<'_> {
                     Processes::Unavailable => "Process list unavailable",
                     _ => "Measuring…",
                 };
-                let r = px.rect(FLY_PAD_X, FLY_LIST, inner, FLY_LIST_H);
+                let r = px.rect(FLY_PAD_X, FLY_LIST, inner, flyout_list_h(self.row));
                 text(dc, &self.fonts.small, p.secondary, &r, message, DT_CENTER);
             }
         }
 
-        let mut sep = px.rect(FLY_PAD_X, FLY_SEP, inner, 1);
+        // Separator, others and footer move down with a taller list.
+        let grow = flyout_grow(self.row);
+        let mut sep = px.rect(FLY_PAD_X, FLY_SEP + grow, inner, 1);
         sep.bottom = sep.top + px.v(1).max(1);
         fill(dc, &sep, p.track);
 
         if let Some(list) = list.filter(|_| !idle) {
-            let r = px.rect(FLY_PAD_X, FLY_OTHERS, inner, FLY_LINE_H);
+            let r = px.rect(FLY_PAD_X, FLY_OTHERS + grow, inner, FLY_LINE_H);
             text(
                 dc,
                 &self.fonts.small,
@@ -816,7 +828,7 @@ impl FlyoutPaint<'_> {
             text(dc, &self.fonts.detail, p.secondary, &r, &others, DT_RIGHT);
         }
 
-        let r = px.rect(FLY_PAD_X, FLY_FOOTER, inner, FLY_LINE_H);
+        let r = px.rect(FLY_PAD_X, FLY_FOOTER + grow, inner, FLY_LINE_H);
         text(
             dc,
             &self.fonts.small,
@@ -1004,7 +1016,7 @@ impl FilesPaint<'_> {
             &f.small,
             p.stale_value,
             &r,
-            "File reads + writes of this app · updates every 1 s",
+            "File reads + writes of this app · updates every 3 s",
             DT_LEFT | DT_END_ELLIPSIS,
         );
     }

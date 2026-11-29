@@ -43,7 +43,7 @@ pub use traffic::Traffic;
 pub const WM_APP_METRICS: u32 = WM_APP + 3;
 
 /// Sampling period while the panel is focused or hovered.
-pub const FAST_INTERVAL: Duration = Duration::from_secs(1);
+pub const FAST_INTERVAL: Duration = Duration::from_secs(5);
 /// Sampling period otherwise.
 pub const SLOW_INTERVAL: Duration = Duration::from_secs(10);
 

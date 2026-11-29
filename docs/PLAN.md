@@ -111,7 +111,7 @@ Behavior:
 ```
 ┌────────────────────┐   WM_APP_METRICS    ┌─────────────────────┐
 │  Metrics thread    │ ──────────────────▶ │                     │
-│  (1 s / 10 s)      │   PostMessageW      │   UI thread         │
+│  (3 s / 10 s)      │   PostMessageW      │   UI thread         │
 │  CPU / RAM / GPU,  │                     │   (message loop,    │
 │  traffic, online   │                     │                     │
 └────────────────────┘                     │    painting, tray,  │
@@ -124,7 +124,7 @@ Behavior:
 ```
 
 - **UI thread** owns the window and only paints. It never blocks on I/O.
-- **Metrics thread** samples CPU / RAM / GPU, network throughput and internet connectivity every 1 s while the panel is focused or hovered and every 10 s otherwise (the first sample always comes after 1 s). While the tooltip is open (`Sampler::set_detail`) it also ranks processes by CPU and by memory for the details flyout (§5.7), and never otherwise. When Windows reports internet access again after being offline, the UI asks the network thread for a new IP lookup. It writes a `MetricsSnapshot` into shared state, then posts `WM_APP_METRICS`, which leads to `InvalidateRect`. The UI flips the rate via `Sampler::set_active`; becoming active wakes the thread so it samples at once if the last sample is ≥ 1 s old. Samples are never closer than 1 s, so CPU/GPU deltas stay meaningful.
+- **Metrics thread** samples CPU / RAM / GPU, network throughput and internet connectivity every 3 s while the panel is focused or hovered and every 10 s otherwise (the first sample always comes after 3 s). While the tooltip is open (`Sampler::set_detail`) it also ranks processes by CPU and by memory for the details flyout (§5.7), and never otherwise. When Windows reports internet access again after being offline, the UI asks the network thread for a new IP lookup. It writes a `MetricsSnapshot` into shared state, then posts `WM_APP_METRICS`, which leads to `InvalidateRect`. The UI flips the rate via `Sampler::set_active`; becoming active wakes the thread so it samples at once if the last sample is ≥ 1 s old. Samples are never closer than 1 s, so CPU/GPU deltas stay meaningful.
 - **Network thread** waits on a channel or event (startup, timer, network change callback, or "Refresh" menu command), performs the HTTP lookup with a timeout, and posts `WM_APP_NETINFO`.
 - Shutdown: a shared `AtomicBool` stop flag plus an event to wake the workers. The threads are joined in `WM_DESTROY`.
 

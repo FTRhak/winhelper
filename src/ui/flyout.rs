@@ -2,7 +2,8 @@
 //! after the cursor rests on one of the tooltip's detail rows for `DELAY`. It
 //! lists the top apps by CPU (CPU row, docs/plans/cpu-details.md), by memory
 //! (RAM row, docs/plans/ram-details.md) or by I/O (Disk row,
-//! docs/plans/disk-details.md), lined up with that row; the Disk kind is wider.
+//! docs/plans/disk-details.md), lined up with that row; the Disk kind is wider
+//! and taller (20 apps, by name).
 //! Like the tooltip it never activates; it takes the mouse so the cursor can
 //! rest on it.
 //!
@@ -29,8 +30,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use super::gdi::{BackBuffer, PaintGuard};
 use super::layout::{
-    files_origin, files_top_offset, flyout_origin, flyout_top_offset, flyout_width, DetailRow,
-    FILES_HEIGHT, FILES_WIDTH, FLY_GAP, FLY_HEIGHT,
+    files_origin, files_top_offset, flyout_height, flyout_origin, flyout_top_offset, flyout_width,
+    DetailRow, FILES_HEIGHT, FILES_WIDTH, FLY_GAP,
 };
 use super::paint::{FilesPaint, FlyoutPaint};
 use super::{scale, state, window};
@@ -84,7 +85,10 @@ pub fn create(instance: HINSTANCE, owner: HWND) -> Result<HWND> {
 }
 
 fn size(row: DetailRow, dpi: u32) -> (i32, i32) {
-    (scale(flyout_width(row), dpi), scale(FLY_HEIGHT, dpi))
+    (
+        scale(flyout_width(row), dpi),
+        scale(flyout_height(row), dpi),
+    )
 }
 
 fn rect_of(hwnd: HWND) -> Option<RECT> {

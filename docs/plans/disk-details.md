@@ -13,6 +13,14 @@ Status: **implemented** (P1–P6). Where the code differs from this spec:
 - Demo data: "high" lists a 114.5 MB/s "Shader Compiler"; "offline" shows the idle
   state.
 - Release binary: 309,760 → 314,368 bytes.
+- **Changed after release:** the flyout lists the **20** busiest apps (`IO_TOP_N`) instead of
+  5, **ordered by name** (case-insensitive) rather than by rate; `others` is still the sum
+  of the rest. The list grows to fit them with a tighter row gap (`FLY_ROW_GAP_DISK` 4, row
+  step 26, highlight margin 2), so the flyout is 300 × 624 (936 px tall at 150 %, inside a
+  1080p work area). Footer: "Top 20 by read + write, by name · every 3 s" (the active sampling interval
+  `FAST_INTERVAL` went from 1 s to 3 s at the same time). CPU and RAM
+  flyouts are unchanged (5 rows, by use). §1, §3.3 and §3.5 below describe the original
+  5-row version.
 
 Design: `design/WinHelper.bl`, board "WinHelper · Minimal", section **"Disk details"**
 (the dark tooltip with the Disk row hovered, and the flyout "Disk flyout / Dark") ·

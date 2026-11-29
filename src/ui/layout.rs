@@ -174,6 +174,51 @@ pub const FLY_OTHERS: i32 = FLY_SEP + 1 + FLY_SECTION_GAP;
 pub const FLY_FOOTER: i32 = FLY_OTHERS + FLY_LINE_H + FLY_SECTION_GAP;
 pub const FLY_HEIGHT: i32 = FLY_FOOTER + FLY_LINE_H + FLY_PAD_Y;
 
+/// Apps listed in the Disk flyout (matches `metrics::process::IO_TOP_N`); its
+/// list grows to fit them, with a tighter gap so the flyout stays on a
+/// 1080p screen at 150 %.
+pub const FLY_ROWS_DISK: i32 = 20;
+pub const FLY_ROW_GAP_DISK: i32 = 4;
+
+/// Apps listed in `row`'s flyout; the height stays fixed with fewer.
+pub fn flyout_rows(row: DetailRow) -> i32 {
+    match row {
+        DetailRow::Cpu | DetailRow::Ram => FLY_ROWS,
+        DetailRow::Disk => FLY_ROWS_DISK,
+    }
+}
+
+/// Distance between the tops of two app rows in `row`'s flyout.
+pub fn flyout_item_step(row: DetailRow) -> i32 {
+    match row {
+        DetailRow::Cpu | DetailRow::Ram => FLY_ITEM_STEP,
+        DetailRow::Disk => FLY_ITEM_H + FLY_ROW_GAP_DISK,
+    }
+}
+
+/// Vertical highlight / hot-zone margin of an app row in `row`'s flyout:
+/// `ROW_HOT_Y`, or half the row gap where that is smaller, so the
+/// highlights of neighboring rows do not overlap.
+pub fn proc_row_hot_y(row: DetailRow) -> i32 {
+    ROW_HOT_Y.min((flyout_item_step(row) - FLY_ITEM_H + 1) / 2)
+}
+
+/// Height of `row`'s app list.
+pub fn flyout_list_h(row: DetailRow) -> i32 {
+    flyout_rows(row) * flyout_item_step(row) - (flyout_item_step(row) - FLY_ITEM_H)
+}
+
+/// How much taller `row`'s list is than the 5-row list: added to `FLY_SEP`,
+/// `FLY_OTHERS`, `FLY_FOOTER` and `FLY_HEIGHT` for that flyout.
+pub fn flyout_grow(row: DetailRow) -> i32 {
+    flyout_list_h(row) - FLY_LIST_H
+}
+
+/// Flyout height for `row`'s content, 96-DPI px.
+pub fn flyout_height(row: DetailRow) -> i32 {
+    FLY_HEIGHT + flyout_grow(row)
+}
+
 // ---- Files flyout (second level, beside the Disk flyout) ---------------------
 
 pub const FILES_WIDTH: i32 = 320;
@@ -237,26 +282,27 @@ pub fn flyout_width(row: DetailRow) -> i32 {
     }
 }
 
-/// Top of app row `i` of a flyout, relative to the flyout's top edge.
-pub fn proc_row_top(i: usize) -> i32 {
-    FLY_LIST + i as i32 * FLY_ITEM_STEP
+/// Top of app row `i` of `row`'s flyout, relative to the flyout's top edge.
+pub fn proc_row_top(row: DetailRow, i: usize) -> i32 {
+    FLY_LIST + i as i32 * flyout_item_step(row)
 }
 
 /// Files flyout top relative to the Disk flyout top, lined up with app row `i`.
 pub fn files_top_offset(i: usize) -> i32 {
-    proc_row_top(i) - FLY_ALIGN
+    proc_row_top(DetailRow::Disk, i) - FLY_ALIGN
 }
 
 /// Screen rect of app row `i` of the Disk flyout, with the highlight margin
 /// (also its hover hot zone).
 pub fn proc_row_rect(flyout: &RECT, i: usize, dpi: u32) -> RECT {
     let v = |px| scale(px, dpi);
-    let top = proc_row_top(i);
+    let top = proc_row_top(DetailRow::Disk, i);
+    let hot_y = proc_row_hot_y(DetailRow::Disk);
     RECT {
         left: flyout.left + v(FLY_PAD_X - ROW_HOT_X),
-        top: flyout.top + v(top - ROW_HOT_Y),
+        top: flyout.top + v(top - hot_y),
         right: flyout.right - v(FLY_PAD_X - ROW_HOT_X),
-        bottom: flyout.top + v(top + FLY_ITEM_H + ROW_HOT_Y),
+        bottom: flyout.top + v(top + FLY_ITEM_H + hot_y),
     }
 }
 
@@ -514,6 +560,23 @@ mod tests {
         assert_eq!(flyout_width(DetailRow::Cpu), 248);
         assert_eq!(flyout_width(DetailRow::Ram), 248);
         assert_eq!(flyout_width(DetailRow::Disk), 300);
+        assert_eq!(flyout_height(DetailRow::Cpu), 254);
+        assert_eq!(flyout_height(DetailRow::Ram), 254);
+    }
+
+    #[test]
+    fn disk_flyout_fits_twenty_rows() {
+        assert_eq!(flyout_rows(DetailRow::Disk), 20);
+        assert_eq!(flyout_item_step(DetailRow::Disk), 26);
+        assert_eq!(flyout_list_h(DetailRow::Disk), 516);
+        assert_eq!(flyout_height(DetailRow::Disk), 624);
+        // 1080p at 150 %: 936 px, inside a 1032 px work area.
+        assert!(scale(flyout_height(DetailRow::Disk), 144) <= 1032);
+        // CPU / RAM keep the design margin; Disk rows tile without overlap.
+        assert_eq!(proc_row_hot_y(DetailRow::Cpu), ROW_HOT_Y);
+        assert_eq!(proc_row_hot_y(DetailRow::Disk), 2);
+        assert_eq!(proc_row_top(DetailRow::Cpu, 1), 66);
+        assert_eq!(proc_row_top(DetailRow::Disk, 19), 529);
     }
 
     #[test]
@@ -679,14 +742,15 @@ mod tests {
             flyout_top_offset(DetailRow::Disk) + files_top_offset(0),
             143
         );
-        assert_eq!(files_top_offset(1), 57);
+        assert_eq!(files_top_offset(1), 52);
     }
 
     #[test]
     fn proc_rows_cover_the_row_and_its_highlight() {
-        let fly = rect(370, 169, 670, 423); // Disk flyout, 300 wide
-        assert_eq!(proc_row_rect(&fly, 0, 96), rect(378, 199, 662, 231));
-        assert_eq!(proc_row_rect(&fly, 1, 96), rect(378, 230, 662, 262));
+        let fly = rect(370, 169, 670, 793); // Disk flyout, 300 wide
+        assert_eq!(proc_row_rect(&fly, 0, 96), rect(378, 202, 662, 228));
+        assert_eq!(proc_row_rect(&fly, 1, 96), rect(378, 228, 662, 254));
+        assert_eq!(proc_row_rect(&fly, 19, 96), rect(378, 696, 662, 722));
     }
 
     #[test]
@@ -717,15 +781,15 @@ mod tests {
     #[test]
     fn hover_spot_finds_app_rows_and_the_files_flyout() {
         let r = HoverRects {
-            flyout: Some(rect(370, 169, 670, 423)),
+            flyout: Some(rect(370, 169, 670, 793)),
             proc_rows: 3,
             files: Some(rect(676, 195, 996, 524)),
             ..spots()
         };
         let at = |x, y| hover_spot(POINT { x, y }, &r, 96);
         assert_eq!(at(500, 210), HoverSpot::ProcRow(0));
-        assert_eq!(at(500, 230), HoverSpot::ProcRow(0)); // rows meet: first wins
-        assert_eq!(at(500, 231), HoverSpot::ProcRow(1));
+        assert_eq!(at(500, 227), HoverSpot::ProcRow(0)); // rows tile
+        assert_eq!(at(500, 228), HoverSpot::ProcRow(1));
         assert_eq!(at(500, 270), HoverSpot::ProcRow(2));
         assert_eq!(at(500, 300), HoverSpot::Flyout); // below the listed rows
         assert_eq!(at(500, 180), HoverSpot::Flyout); // header

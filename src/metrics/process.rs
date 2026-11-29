@@ -33,8 +33,10 @@ use windows::Win32::System::Threading::{
 
 use crate::win::OwnedHandle;
 
-/// Apps listed in the flyout.
+/// Apps listed in the CPU and RAM flyouts.
 pub const TOP_N: usize = 5;
+/// Apps listed in the Disk flyout: the busiest by I/O, shown by name.
+pub const IO_TOP_N: usize = 20;
 
 /// One app in a top list (all processes with the same image name).
 #[derive(Clone, Debug, PartialEq)]
@@ -55,7 +57,8 @@ pub struct AppUsage {
 /// The heaviest apps by one measure, plus the sum of the rest.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct TopList {
-    /// At most `TOP_N`, heaviest first.
+    /// CPU and memory: at most `TOP_N`, heaviest first. I/O: the `IO_TOP_N`
+    /// heaviest, ordered by name.
     pub top: Vec<AppUsage>,
     /// Sum of every other app, in the same unit as `AppUsage::value`.
     pub others: f64,
@@ -258,6 +261,11 @@ fn rank_io(prev: &HashMap<Key, Counters>, now: &[Entry], secs: f64, n: usize) ->
     // Sorted largest first, so the idle groups are the tail of `top`.
     ranking.top.retain(|r| r.value > 0.0);
     Some(ranking)
+}
+
+/// Orders a list by display name, ignoring case; ties by key.
+fn sort_by_name(apps: &mut [AppUsage]) {
+    apps.sort_by_cached_key(|a| (a.name.to_lowercase(), a.key.clone()));
 }
 
 /// PIDs whose lowercase image is `key`.
@@ -478,7 +486,7 @@ impl ProcSampler {
         let io = if self.prev.is_empty() {
             None
         } else {
-            rank_io(&self.prev, &entries, secs, TOP_N)
+            rank_io(&self.prev, &entries, secs, IO_TOP_N)
         };
         let memory = rank_memory(&entries, TOP_N);
         let running = memory.running;
@@ -489,7 +497,11 @@ impl ProcSampler {
             .map(|e| (e.pid, e.image.to_lowercase()))
             .collect();
         let cpu = cpu.map(|r| self.named(r));
-        let io = io.map(|r| self.named_io(r));
+        let io = io.map(|r| {
+            let mut list = self.named_io(r);
+            sort_by_name(&mut list.top);
+            list
+        });
         let memory = self.named(memory);
         self.last_memory = Some((memory.clone(), running));
         self.forget_old_names();
@@ -820,6 +832,36 @@ mod tests {
         // With room for all four, the idle one is still left out.
         let r = rank_io(&before, &now, 1.0, 5).unwrap();
         assert_eq!(r.top.len(), 3);
+    }
+
+    #[test]
+    fn io_list_sorts_by_name_ignoring_case() {
+        let app = |name: &str, key: &str, value| AppUsage {
+            name: name.into(),
+            key: key.into(),
+            count: 1,
+            value,
+            split: None,
+        };
+        let mut apps = vec![
+            app("System", "system", 9.0),
+            app("explorer", "explorer.exe", 1.0),
+            app("Antimalware", "msmpeng.exe", 5.0),
+            app("Code", "code2.exe", 2.0),
+            app("code", "code1.exe", 3.0),
+        ];
+        sort_by_name(&mut apps);
+        let keys: Vec<&str> = apps.iter().map(|a| a.key.as_str()).collect();
+        assert_eq!(
+            keys,
+            [
+                "msmpeng.exe",
+                "code1.exe",
+                "code2.exe",
+                "explorer.exe",
+                "system"
+            ]
+        );
     }
 
     #[test]
